@@ -1,0 +1,51 @@
+import os
+from dotenv import load_dotenv, find_dotenv
+from urllib.parse import urlparse, parse_qs, unquote_plus
+
+# Load thứ tự: .env -> .env.local (ghi đè nếu cùng khóa)
+load_dotenv(find_dotenv(".env"), override=False)
+load_dotenv(find_dotenv(".env.local"), override=True)
+
+
+def _from_db_url(url: str) -> str:
+    u = urlparse(url)
+    user = unquote_plus(u.username) if u.username else None
+    pwd = unquote_plus(u.password) if u.password else None
+    host = u.hostname or "localhost"
+    port = f",{u.port}" if u.port else ""
+    database = (u.path or "/").lstrip("/") or "master"
+    q = {k: unquote_plus(v[0]) for k, v in parse_qs(u.query).items()}
+    driver = q.pop("driver", "ODBC Driver 18 for SQL Server")
+    creds = f"UID={user};PWD={pwd}" if user and pwd else "Trusted_Connection=yes"
+    extras = ";".join(f"{k}={v}" for k, v in q.items())
+    tail = f";{extras}" if extras else ""
+    return f"DRIVER={{{driver}}};SERVER={host}{port};DATABASE={database};{creds}{tail}"
+
+
+def build_connection_string() -> str:
+    """Tạo ODBC connection string từ .env.
+    Ưu tiên DB_URL. Nếu không có, dùng DB_SERVER/DB_NAME/DB_UID/DB_PWD/ODBC_DRIVER.
+    Mặc định Encrypt=yes;TrustServerCertificate=yes khi không nêu rõ trong .env.
+    """
+    db_url = os.getenv("DB_URL")
+    if db_url:
+        cs = _from_db_url(db_url)
+        # Bổ sung mặc định nếu thiếu thông số bảo mật
+        if "Encrypt=" not in cs:
+            cs += ";Encrypt=yes"
+        if "TrustServerCertificate=" not in cs:
+            cs += ";TrustServerCertificate=yes"
+        return cs
+    server = os.getenv("DB_SERVER", "localhost")
+    database = os.getenv("DB_NAME", "FashionDB")
+    driver = os.getenv("ODBC_DRIVER", "ODBC Driver 18 for SQL Server")
+    uid = os.getenv("DB_UID")
+    pwd = os.getenv("DB_PWD")
+    security = "Encrypt=yes;TrustServerCertificate=yes"
+    if uid and pwd:
+        return f"DRIVER={{{driver}}};SERVER={server};DATABASE={database};UID={uid};PWD={pwd};{security}"
+    return f"DRIVER={{{driver}}};SERVER={server};DATABASE={database};Trusted_Connection=yes;{security}"
+
+
+def get_lang(default: str = "vi") -> str:
+    return os.getenv("APP_LANG", default).lower()
