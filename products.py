@@ -1,5 +1,5 @@
 from typing import Optional
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox
@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QPixmap
 from db import DatabaseManager
 from models import ProductInfo
-from common import STATUSES
+from common import STATUSES, PREFS, BUS
 
 class ProductDialog(QDialog):
     def __init__(self, db: DatabaseManager, product_id: Optional[int] = None):
@@ -105,6 +105,9 @@ class ProductListWidget(QWidget):
         super().__init__()
         self.db = db
         self._ui(); self._load()
+        PREFS.changed.connect(self._on_prefs_changed)
+        self._reentrant = False
+        self.tbl.itemChanged.connect(self._on_item_changed)
 
     def _ui(self):
         lay = QVBoxLayout(self)
@@ -124,6 +127,9 @@ class ProductListWidget(QWidget):
         self.tbl.setHorizontalHeaderLabels(["Ảnh","Mã","Tên","SKU","Bộ sưu tập","Vải chính","Nhà CC vải","Kế hoạch SX","Xưởng","Tiến độ"])
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.verticalHeader().setDefaultSectionSize(72)
+        self.tbl.setIconSize(QSize(64,64))
+        self.tbl.horizontalHeader().setStretchLastSection(True)
         lay.addWidget(self.tbl)
 
     def _rows(self):
@@ -131,15 +137,17 @@ class ProductListWidget(QWidget):
         return self.db.search_products(term)
 
     def _load(self):
+        self._reentrant = True
         rows = self._rows(); self.tbl.setRowCount(len(rows))
         for i, r in enumerate(rows):
             # image
             img = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=(SELECT id FROM dbo.products WHERE product_code=?)", [r['product_code']])
-            lbl = QLabel(); lbl.setFixedSize(80,60); lbl.setAlignment(Qt.AlignCenter); lbl.setStyleSheet("border:1px solid #eee;background:#fafafa")
+            lbl = QLabel(); lbl.setFixedSize(64,64); lbl.setAlignment(Qt.AlignCenter); lbl.setStyleSheet("border:1px solid #eee;background:#fafafa")
             if img and img[0].get('thumb'):
                 px = QPixmap(); px.loadFromData(img[0]['thumb'])
-                lbl.setPixmap(px.scaled(78,58, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                lbl.setPixmap(px.scaled(64,64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.tbl.setCellWidget(i,0,lbl)
+            self.tbl.setRowHeight(i, 72)
             # text columns
             self.tbl.setItem(i,1,QTableWidgetItem(r['product_code']))
             self.tbl.setItem(i,2,QTableWidgetItem(r['product_name']))
@@ -154,6 +162,10 @@ class ProductListWidget(QWidget):
             pb = QProgressBar(); pb.setValue(int(r.get('progress_pct') or 0))
             self.tbl.setCellWidget(i,9,pb)
         self.tbl.resizeColumnsToContents()
+        self._reentrant = False
+
+    def reload(self):
+        self._load()
 
     def _selected_product_id(self) -> Optional[int]:
         i = self.tbl.currentRow()
@@ -189,3 +201,33 @@ class ProductListWidget(QWidget):
             self._load()
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Không thể xoá: {e}")
+
+    def _on_prefs_changed(self, k, v):
+        if k == "density":
+            self.apply_density()
+
+    def apply_density(self):
+        dens = PREFS.get("density")
+        row_h  = 72 if dens == "comfortable" else 56
+        icon_s = 64 if dens == "comfortable" else 48
+        self.tbl.verticalHeader().setDefaultSectionSize(row_h)
+        self.tbl.setIconSize(QSize(icon_s, icon_s))
+        for r in range(self.tbl.rowCount()):
+            self.tbl.setRowHeight(r, row_h)
+
+    def _on_item_changed(self, item):
+        if self._reentrant:
+            return
+        row = item.row()
+        pid = int(self.tbl.item(row, 0).data(Qt.UserRole))  # cột 0 lưu id trong UserRole
+        col = item.column()
+        field_map = {1: "product_name", 2: "sku", 3: "status", 4: "priority"}  # chỉnh theo bảng của bạn
+        if col not in field_map:
+            return
+        field = field_map[col]
+        val = item.text()
+        try:
+            self.db.update_product_field(pid, field, val)  # sẽ tự notify
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", f"Cập nhật thất bại: {e}")
+            self.reload()

@@ -1,12 +1,14 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QTableWidget, QTableWidgetItem, QPushButton, QTabWidget
 from PySide6.QtGui import QColor
 from db import DatabaseManager
+from common import PREFS
 
 class InventoryWidget(QWidget):
     def __init__(self, db: DatabaseManager):
         super().__init__()
         self.db = db
         self._ui(); self.load()
+        PREFS.changed.connect(self._on_prefs_changed)
 
     def _ui(self):
         lay = QVBoxLayout(self)
@@ -30,6 +32,9 @@ class InventoryWidget(QWidget):
 
     def load(self):
         self._load_materials(); self._load_products()
+
+    def reload(self):
+        self._load()
 
     def _load_materials(self):
         rows = self.db.material_onhand()
@@ -55,3 +60,17 @@ class InventoryWidget(QWidget):
             self.tbl_p.setItem(i,3,QTableWidgetItem(r['warehouse_name']))
             self.tbl_p.setItem(i,4,QTableWidgetItem(f"{float(r['qty_on_hand']):.2f}"))
         self.tbl_p.resizeColumnsToContents()
+
+    def _on_prefs_changed(self, k, v):
+        if k == "density":
+            self.apply_density()
+
+    def apply_density(self):
+        dens = PREFS.get("density")
+        row_h = 68 if dens == "comfortable" else 52
+        self.tbl_m.verticalHeader().setDefaultSectionSize(row_h)
+        self.tbl_p.verticalHeader().setDefaultSectionSize(row_h)
+        for r in range(self.tbl_m.rowCount()):
+            self.tbl_m.setRowHeight(r, row_h)
+        for r in range(self.tbl_p.rowCount()):
+            self.tbl_p.setRowHeight(r, row_h)

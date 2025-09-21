@@ -1,12 +1,14 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton, QTableWidget, QTableWidgetItem, QMessageBox
 from PySide6.QtGui import QColor
 from db import DatabaseManager
+from common import PREFS
 
 class BOMWidget(QWidget):
     def __init__(self, db: DatabaseManager):
         super().__init__()
         self.db = db
         self._ui(); self._load_products()
+        PREFS.changed.connect(self._on_prefs_changed)
 
     def _ui(self):
         lay = QVBoxLayout(self)
@@ -62,3 +64,20 @@ class BOMWidget(QWidget):
             self.sum.setItem(r,2,QTableWidgetItem(f"{per_unit:.4f}"))
             self.sum.setItem(r,3,QTableWidgetItem(f"{total:.2f}"))
         self.sum.resizeColumnsToContents()
+
+    def _on_prefs_changed(self, k, v):
+        if k == "density":
+            self.apply_density()
+
+    def apply_density(self):
+        dens = PREFS.get("density")
+        row_h = 68 if dens == "comfortable" else 52
+        self.tbl.verticalHeader().setDefaultSectionSize(row_h)
+        self.sum.verticalHeader().setDefaultSectionSize(row_h)
+        for r in range(self.tbl.rowCount()):
+            self.tbl.setRowHeight(r, row_h)
+        for r in range(self.sum.rowCount()):
+            self.sum.setRowHeight(r, row_h)
+
+    def reload(self):
+        self._load()

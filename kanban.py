@@ -1,33 +1,30 @@
 from typing import Dict, List
-from PySide6.QtCore import Qt, QMimeData
+from PySide6.QtCore import Qt, QMimeData, QTimer, QPoint
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox
-)
-from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy)
+from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor
 from models import ProductInfo
-from common import STATUSES, STATUS_BG, PREFS
+from common import STATUSES, STATUS_BG, PREFS, BUS
 from db import DatabaseManager
 
-class ProductCard(QFrame):
-    BASE_W, BASE_H = 260, 320
-    def __init__(self, product: ProductInfo):
-        super().__init__()
-        self.product = product
-        scale = int(PREFS.get("card_scale") or 90)
-        self.setFixedSize(int(280*scale/100), int(350*scale/100))
-        self.compact = True
-        self.scale_pct = scale
-        self.setFrameStyle(QFrame.Box)
-        self.setStyleSheet("""
-            QFrame { background-color: white; border: 2px solid #e0e0e0; border-radius: 8px; margin: 5px; }
-            QFrame:hover { border-color: #4CAF50; }
-        """)
-        self._ui()
+MIMETYPE = "application/x-product-id"
 
-    def _apply_size(self):
-        w = int(self.BASE_W * self.scale_pct / 100)
-        h = int(self.BASE_H * self.scale_pct / 100)
-        self.setFixedSize(w+20, h+30)
+HOLD_MS = 300  # thời gian nhấn giữ (ms)
+
+class ProductCard(QFrame):
+    def __init__(self, product, parent=None):
+        super().__init__(parent)
+        self.product = product
+        self.setObjectName("KanbanCard")
+        self.setFrameShape(QFrame.NoFrame)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self._pressing = False
+        self._press_pos = QPoint()
+        self._hold = QTimer(self)
+        self._hold.setSingleShot(True)
+        self._hold.timeout.connect(self._begin_drag_hold)
+        self.setCursor(Qt.OpenHandCursor)
+        self._ui()
 
     def _ui(self):
         from PySide6.QtWidgets import QVBoxLayout, QLabel, QProgressBar
@@ -41,71 +38,233 @@ class ProductCard(QFrame):
         self.lbl_name = QLabel(self.product.product_name); self.lbl_name.setWordWrap(True)
         self.info.addWidget(self.lbl_code)
         self.info.addWidget(self.lbl_name)
-        self.lbl_coll = QLabel(f"📁 {self.product.collection_code}") if self.product.collection_code else None
-        self.lbl_mf = QLabel(f"🧵 {self.product.main_fabric}") if self.product.main_fabric else None
-        self.lbl_fs = QLabel(f"🏭 {self.product.fabric_supplier}") if self.product.fabric_supplier else None
-        self.lbl_fx = QLabel(f"🏗️ {self.product.factory_name}") if self.product.factory_name else None
+        self.lbl_coll = QLabel(f"\U0001F4C1 {self.product.collection_code}") if self.product.collection_code else None
+        self.lbl_mf = QLabel(f"\U0001F9F5 {self.product.main_fabric}") if self.product.main_fabric else None
+        self.lbl_fs = QLabel(f"\U0001FFED {self.product.fabric_supplier}") if self.product.fabric_supplier else None
+        self.lbl_fx = QLabel(f"\U0001F3D7\uFE0F {self.product.factory_name}") if self.product.factory_name else None
         for w in [self.lbl_coll, self.lbl_mf, self.lbl_fs, self.lbl_fx]:
             if w: self.info.addWidget(w)
         self.lay.addLayout(self.info)
         self.pb = QProgressBar(); self.lay.addWidget(self.pb)
-        # fill data
         if self.product.image_data:
             px = QPixmap(); px.loadFromData(self.product.image_data)
             self.img.setPixmap(px.scaledToHeight(118, Qt.SmoothTransformation))
         else:
             self.img.setText("No Image")
         self.pb.setValue(int(self.product.progress_pct or 0))
-        self._apply_size()
 
-    def apply_prefs(self, compact: bool, scale_pct: int):
-        self.compact = compact
-        self.scale_pct = max(70, min(150, int(scale_pct or 90)))
-        # compact: ẩn bớt chi tiết để tăng mật độ
-        if self.lbl_fs: self.lbl_fs.setVisible(not compact)
-        if self.lbl_fx: self.lbl_fx.setVisible(not compact)
-        self._apply_size()
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._pressing = True
+            self._press_pos = e.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            self._hold.start(HOLD_MS)
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._pressing = False
+        self._hold.stop()
+        self.setCursor(Qt.OpenHandCursor)
+        super().mouseReleaseEvent(e)
+
+    # KHÔNG cần mouseMoveEvent để đếm khoảng cách nữa
+    # def mouseMoveEvent(self, e): pass
+
+    def _begin_drag_hold(self):
+        if not self._pressing:
+            return
+        self._pressing = False; self._hold.stop()
+        drag = QDrag(self)
+        md = QMimeData(); md.setData(MIMETYPE, str(self.product.id).encode("utf-8"))
+        drag.setMimeData(md)
+        pm = self.grab()
+        p = QPainter(pm); p.fillRect(pm.rect(), QColor(0, 0, 0, 80)); p.end()
+        drag.setPixmap(pm)
+        drag.setHotSpot(self._press_pos)
+        drag.exec(Qt.MoveAction)
+
+class _DropArea(QWidget):
+    def __init__(self, on_drop, status_code, parent=None):
+        super().__init__(parent)
+        self.on_drop = on_drop
+        self.status_code = status_code
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(MIMETYPE):
+            e.setDropAction(Qt.MoveAction); e.accept()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasFormat(MIMETYPE):
+            e.setDropAction(Qt.MoveAction); e.accept()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        if not e.mimeData().hasFormat(MIMETYPE): 
+            e.ignore(); return
+        pid = int(bytes(e.mimeData().data(MIMETYPE)).decode("utf-8"))
+        e.setDropAction(Qt.MoveAction); e.accept()
+        QTimer.singleShot(0, lambda: self.on_drop(pid, self.status_code))
 
 class KanbanColumn(QFrame):
     def __init__(self, status_code: str, title: str, on_drop):
         super().__init__()
+        self.setObjectName("KanbanColumn")
+        self.setFrameShape(QFrame.NoFrame)
         self.status_code = status_code; self.on_drop = on_drop
-        self.setFrameStyle(QFrame.StyledPanel | QFrame.Raised)
         self.setAcceptDrops(True)
-        self.setStyleSheet("QFrame{background:#fafafa;border:1px solid #e0e0e0;border-radius:8px}")
         self._ui(title)
+        self.setStyleSheet("")  # để style lấy từ app
 
     def _ui(self, title: str):
         self.v = QVBoxLayout(self)
-        hdr = QLabel(title); hdr.setAlignment(Qt.AlignCenter)
-        hdr.setStyleSheet("QLabel{background:#4CAF50;color:white;padding:6px;border-top-left-radius:8px;border-top-right-radius:8px}")
+        self.v.setContentsMargins(0, 0, 0, 0)
+        self.v.setSpacing(0)
+        hdr = QLabel(title)
+        hdr.setObjectName("KanbanHeader")
+        hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hdr.setMinimumHeight(35)
+        hdr.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.v.addWidget(hdr)
-        self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True)
-        self.inner = QWidget(); self.inner_l = QVBoxLayout(self.inner); self.inner_l.addStretch(1)
+        self.scroll = QScrollArea(self)
+        self.scroll.setObjectName("KanbanScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.inner = _DropArea(self.on_drop, self.status_code, self)
+        self.inner_l = QVBoxLayout(self.inner)
+        self.inner_l.setContentsMargins(6, 6, 6, 6)
+        self.inner_l.setSpacing(8)
+        self.inner_l.setAlignment(Qt.AlignTop)
         self.scroll.setWidget(self.inner)
         self.v.addWidget(self.scroll)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+
+    def _fit_card_width(self, w: QWidget):
+        vw = self.scroll.viewport().width()
+        m = self.inner_l.contentsMargins()
+        target = max(120, vw - m.left() - m.right())
+        w.setMinimumWidth(target)
+        w.setMaximumWidth(target)
+
+    def create_item_widget(self, image_path, title, description):
+        item_widget = QWidget()
+        item_layout = QVBoxLayout(item_widget)
+        item_layout.setContentsMargins(4, 4, 4, 4)
+        item_layout.setSpacing(4)
+        image_label = QLabel()
+        image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        image_label.setScaledContents(False)
+        image_label.setMinimumHeight(200)
+        if image_path:
+            pixmap = QPixmap(image_path)
+            if not pixmap.isNull():
+                container_width = self.inner.width() - 12
+                scaled_pixmap = self.load_image_with_ratio(pixmap, container_width)
+                image_label.setPixmap(scaled_pixmap)
+                image_label.setFixedHeight(scaled_pixmap.height())
+        title_label = QLabel(title)
+        title_label.setWordWrap(True)
+        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_label.setStyleSheet("font-weight: bold; font-size: 12px; margin: 2px;")
+        desc_label = QLabel(description)
+        desc_label.setWordWrap(True)
+        desc_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        desc_label.setStyleSheet("font-size: 11px; color: #666; margin: 2px;")
+        desc_label.setMaximumHeight(40)
+        item_layout.addWidget(image_label)
+        item_layout.addWidget(title_label)
+        item_layout.addWidget(desc_label)
+        item_widget.setStyleSheet("""
+            QWidget {
+                background-color: white;
+                border: 1px solid #ddd;
+                border-radius: 6px;
+            }
+            QWidget:hover {
+                border: 1px solid #aaa;
+                background-color: #f8f8f8;
+            }
+        """)
+        return item_widget
+
+    def load_image_with_ratio(self, pixmap, max_width):
+        if pixmap.isNull():
+            return pixmap
+        width = pixmap.width()
+        height = pixmap.height()
+        if width == 0 or height == 0:
+            return pixmap
+        ratio = height / width
+        if ratio > 1.2:
+            scaled_height = int(max_width * ratio)
+            return pixmap.scaled(max_width, scaled_height, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        else:
+            return pixmap.scaledToWidth(max_width, Qt.TransformationMode.SmoothTransformation)
+
+    def update_item_images(self):
+        container_width = self.inner.width() - 12
+        for i in range(self.inner_l.count()):
+            it = self.inner_l.itemAt(i)
+            if not it or not it.widget():
+                continue
+            for child in it.widget().findChildren(QLabel):
+                if child.pixmap() and not child.pixmap().isNull():
+                    pm = child.pixmap()
+                    spm = self.load_image_with_ratio(pm, container_width)
+                    child.setPixmap(spm)
+                    child.setFixedHeight(spm.height())
+                    break
+
+    def add_item(self, image_path, title, description):
+        item_widget = self.create_item_widget(image_path, title, description)
+        item_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.inner_l.insertWidget(self.inner_l.count() - 1, item_widget)
+        item_widget.setMinimumWidth(self.inner.width() - 12)
+
+    def add_card(self, card: QWidget):
+        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self.inner_l.addWidget(card, 0, Qt.AlignTop)
+        self._fit_card_width(card)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        for i in range(self.inner_l.count()):
+            it = self.inner_l.itemAt(i)
+            w = it.widget()
+            if w:
+                self._fit_card_width(w)
+        self.update_item_images()
 
     def clear_cards(self):
-        # remove all cards before the stretch
-        for i in reversed(range(self.inner_l.count()-1)):
+        for i in reversed(range(self.inner_l.count())):
             w = self.inner_l.itemAt(i).widget()
             if w:
                 w.setParent(None)
 
-    def add_card(self, card: QWidget):
-        self.inner_l.insertWidget(self.inner_l.count()-1, card)
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        vw = self.scroll.viewport().width()
+        target = max(120, vw - self.inner_l.contentsMargins().left() - self.inner_l.contentsMargins().right() - 4)
+        for i in range(self.inner_l.count()):
+            w = self.inner_l.itemAt(i).widget()
+            if not w: continue
+            w.setMaximumWidth(target)
 
     # DnD
     def dragEnterEvent(self, e):
         if e.mimeData().hasText() and e.mimeData().text().startswith("product:"):
             e.acceptProposedAction()
-
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasText() and e.mimeData().text().startswith("product:"):
+            e.acceptProposedAction()
     def dropEvent(self, e):
-        txt = e.mimeData().text()
-        try:
-            pid = int(txt.split(":",1)[1])
-        except Exception:
-            return
+        pid = int(e.mimeData().text().split(":")[1])
         self.on_drop(pid, self.status_code)
         e.acceptProposedAction()
 
@@ -114,10 +273,8 @@ class KanbanBoard(QWidget):
         super().__init__()
         self.db = db
         self.columns: Dict[str, KanbanColumn] = {}
-        self.compact = True
-        self.scale_pct = int(PREFS.get("card_scale") or 90)
-        PREFS.changed.connect(lambda k,v: self.reload() if k in ("card_scale","kanban_compact") else None)
-        self._ui(); self._wire(); self.reload()
+        self._ui(); self.reload()
+        BUS.data_changed.connect(self._on_products_changed)
 
     def _ui(self):
         root = QVBoxLayout(self)
@@ -125,42 +282,18 @@ class KanbanBoard(QWidget):
         btn_refresh = QPushButton("Làm mới"); btn_refresh.clicked.connect(self.reload)
         tools.addWidget(btn_refresh); tools.addStretch(1)
         root.addLayout(tools)
-        self.row = QHBoxLayout(); root.addLayout(self.row)
+        self.row = QHBoxLayout()
+        self.row.setContentsMargins(8, 0, 8, 8)
+        self.row.setSpacing(12)
+        root.addLayout(self.row)
         for code, label in STATUSES:
             col = KanbanColumn(code, label, self._handle_drop)
             self.columns[code] = col
             self.row.addWidget(col, 1)
 
-    def _wire(self):
-        self.compact = bool(str(PREFS.get("kanban_compact")).lower() in ("1","true","yes","on"))
-        try:
-            self.scale_pct = int(PREFS.get("card_scale"))
-        except Exception:
-            self.scale_pct = 90
-
-    def _on_pref(self, key: str, value):
-        if key == "kanban_compact":
-            self.compact = bool(str(value).lower() in ("1","true","yes","on"))
-            self._apply_to_cards()
-        elif key == "card_scale":
-            try:
-                self.scale_pct = int(value)
-            except Exception:
-                self.scale_pct = 90
-            self._apply_to_cards()
-
-    def _apply_to_cards(self):
-        for col in self.columns.values():
-            for i in range(col.inner_l.count()-1):
-                w = col.inner_l.itemAt(i).widget()
-                if isinstance(w, ProductCard):
-                    w.apply_prefs(self.compact, self.scale_pct)
-
     def reload(self):
-        # clear all columns
         for col in self.columns.values():
             col.clear_cards()
-        # fetch
         rows = self.db.kanban_products()
         for r in rows:
             p = ProductInfo(
@@ -180,12 +313,14 @@ class KanbanBoard(QWidget):
                 progress_pct=int(r.get("progress_pct") or 0),
             )
             card = ProductCard(p)
-            card.apply_prefs(self.compact, self.scale_pct)
             self.columns.get(p.status, self.columns[STATUSES[0][0]]).add_card(card)
+
+    def _on_products_changed(self, entity, action, ids, fields):
+        self.reload()
 
     def _handle_drop(self, product_id: int, new_status: str):
         try:
-            self.db.set_product_status_by_id(product_id, new_status)
-            self.reload()
+            self.db.set_product_status_by_id(product_id, new_status)  # DB sẽ emit BUS
+            QTimer.singleShot(0, self.reload)  # refresh Kanban
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Cập nhật trạng thái thất bại: {e}")

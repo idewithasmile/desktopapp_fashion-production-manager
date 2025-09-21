@@ -1,32 +1,26 @@
 import pyodbc
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 from settings import build_connection_string
+from common import notify_product_change
 
 class DatabaseManager:
-    def __init__(self, connection_string: str | None = None) -> None:
-        self.connection_string = connection_string or build_connection_string()
+    def __init__(self, conn_str: str):
+        self.connection_string = conn_str  # FIX
 
-    def connect(self) -> pyodbc.Connection:
-        cn = pyodbc.connect(self.connection_string)
-        cn.autocommit = True
-        return cn
+    def connect(self):
+        return pyodbc.connect(self.connection_string, autocommit=True)
 
     # --------------------- low level ---------------------
-    def query(self, sql: str, params: Iterable[Any] | None = None) -> List[Dict[str, Any]]:
+    def query(self, sql: str, params: Optional[list] = None) -> List[Dict[str, Any]]:
         with self.connect() as cn:
             cur = cn.cursor()
-            cur.execute(sql, tuple(params or ()))
-            cols = [c[0] for c in cur.description]
-            out: List[Dict[str, Any]] = []
-            for r in cur.fetchall():
-                d = {cols[i]: (bytes(r[i]) if isinstance(r[i], memoryview) else r[i]) for i in range(len(cols))}
-                out.append(d)
-            return out
+            cur.execute(sql, params or [])
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
 
-    def execute(self, sql: str, params: Iterable[Any] | None = None) -> None:
+    def execute(self, sql: str, params: Optional[list] = None) -> None:
         with self.connect() as cn:
-            cur = cn.cursor(); cur.execute(sql, tuple(params or ()))
-            cn.commit()
+            cn.cursor().execute(sql, params or [])
 
     def exec_proc(self, name: str, params: Iterable[Any] | None = None) -> None:
         placeholders = ",".join(["?" for _ in (params or [])])
@@ -45,15 +39,17 @@ class DatabaseManager:
         return rows[0] if rows else None
 
     def set_product_status_by_id(self, product_id: int, new_status: str) -> None:
-        row = self.query("SELECT product_code, product_name, sku FROM dbo.products WHERE id=?", [product_id])
-        if not row:
-            return
-        p = row[0]
-        self.upsert_product(p["product_code"], p["product_name"], p.get("sku"), new_status)
+        self.execute("UPDATE dbo.products SET status=? WHERE id=?", [new_status, product_id])
+        notify_product_change("status_changed", [product_id], {"status": new_status})
+
+    def update_product_field(self, product_id: int, field: str, value):
+        self.execute(f"UPDATE dbo.products SET {field}=? WHERE id=?", [value, product_id])
+        notify_product_change("updated", [product_id], {field: value})
 
     def delete_product_by_id(self, product_id: int) -> None:
         # Xoá cứng. Nếu có ràng buộc khoá ngoại, SQL sẽ báo lỗi -> UI sẽ hiển thị.
         self.execute("DELETE FROM dbo.products WHERE id=?", [product_id])
+        notify_product_change("deleted", [product_id])
 
     def insert_primary_image(self, product_id: int, image_bytes: bytes) -> None:
         self.execute(
