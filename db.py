@@ -87,7 +87,7 @@ class DatabaseManager:
         )
         return self.query(sql)
 
-    def search_products(self, term: str) -> List[Dict[str, Any]]:
+    def search_products(self, term: str) -> list[dict]:
         like = f"%{term}%" if term else "%"
         sql = (
             """
@@ -155,3 +155,28 @@ class DatabaseManager:
             """
         )
         return self.query(sql)
+
+    def list_products_basic(self):
+        return self.query("SELECT id, product_code, product_name FROM dbo.products ORDER BY product_code")
+
+    def list_materials(self):
+        return self.query("SELECT id, material_code, material_name FROM dbo.materials ORDER BY material_name")
+
+    def active_bom_lines_of(self, product_code: str):
+        sql = """
+        SELECT m.material_code, bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
+        FROM dbo.products p
+        JOIN dbo.product_boms b ON b.product_id=p.id AND b.is_active=1
+        JOIN dbo.product_bom_lines bl ON bl.bom_id=b.id
+        JOIN dbo.materials m ON m.id=bl.material_id
+        WHERE p.product_code=?
+        ORDER BY bl.is_main_fabric DESC, m.material_name
+        """
+        return self.query(sql, [product_code])
+
+    def bom_upsert(self, product_code: str, version_no: int, note: str | None, lines: list[dict]):
+        import json
+        self.exec_proc("sp_bom_upsert", [product_code, version_no, note, json.dumps(lines, ensure_ascii=False)])
+
+    def create_collection(self, code: str, name: str):
+        self.exec_proc("usp_collection_create", [code, name])

@@ -2,7 +2,8 @@ from typing import Optional
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
-    QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox
+    QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
+    QDoubleSpinBox, QInputDialog
 )
 from PySide6.QtGui import QPixmap
 from db import DatabaseManager
@@ -25,16 +26,36 @@ class ProductDialog(QDialog):
         self.ed_code = QLineEdit(); self.ed_name = QLineEdit(); self.ed_sku = QLineEdit()
         self.cb_status = QComboBox(); [self.cb_status.addItem(lbl, val) for val, lbl in STATUSES]
         self.cb_collection = QComboBox()
+        # NEW: gợi ý từ sp khác
+        self.cb_clone = QComboBox(); self.cb_clone.setEditable(True); self.cb_clone.setInsertPolicy(QComboBox.NoInsert)
+        self.cb_clone.addItem("-- Không sao chép --", None)
+        # NEW: vải chính nhanh
+        self.cb_main_mat = QComboBox(); self.cb_main_mat.setEditable(True)
+        self.sb_qty = QDoubleSpinBox(); self.sb_qty.setDecimals(3); self.sb_qty.setRange(0, 1_000); self.sb_qty.setValue(1.0)
+        self.sb_wast = QDoubleSpinBox(); self.sb_wast.setDecimals(1); self.sb_wast.setRange(0, 100); self.sb_wast.setValue(3.0)
+        row_mat = QHBoxLayout()
+        row_mat.addWidget(self.cb_main_mat); row_mat.addWidget(QLabel("ĐM:")); row_mat.addWidget(self.sb_qty); row_mat.addWidget(QLabel("Hao hụt %:")); row_mat.addWidget(self.sb_wast)
+        # NEW: nút tạo collection
+        btn_new_coll = QPushButton("➕ Tạo bộ sưu tập"); btn_new_coll.clicked.connect(self._new_collection)
         form.addRow("Mã sản phẩm:", self.ed_code)
         form.addRow("Tên sản phẩm:", self.ed_name)
         form.addRow("SKU:", self.ed_sku)
         form.addRow("Trạng thái:", self.cb_status)
         form.addRow("Bộ sưu tập:", self.cb_collection)
+        form.addRow("", btn_new_coll)
+        form.addRow("Sao chép BOM từ:", self.cb_clone)
+        container = QWidget(self)
+        container.setLayout(row_mat)
+        form.addRow("Vải chính (tùy chọn):", container)
         lay.addLayout(form)
-        self.img = QLabel("Không có hình ảnh"); self.img.setFixedSize(220,160); self.img.setAlignment(Qt.AlignCenter); self.img.setStyleSheet("border:1px solid #ddd;background:#f5f5f5")
+        self.img = QLabel("Không có hình ảnh")
+        self.img.setFixedSize(220,160)
+        self.img.setAlignment(Qt.AlignCenter)
+        self.img.setStyleSheet("border:1px solid #ddd;background:#f5f5f5")
         row = QHBoxLayout(); up = QPushButton("Chọn hình"); rm = QPushButton("Xoá hình"); up.clicked.connect(self._pick); rm.clicked.connect(self._rm)
         row.addWidget(up); row.addWidget(rm)
-        lay.addWidget(self.img); lay.addLayout(row)
+        lay.addWidget(self.img)
+        lay.addLayout(row)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self._save); btns.rejected.connect(self.reject)
         lay.addWidget(btns)
@@ -44,7 +65,16 @@ class ProductDialog(QDialog):
         self.cb_collection.addItem("-- Không có --", None)
         for c in self.db.get_collections():
             self.cb_collection.addItem(f"{c['code']} - {c['name']}", c['id'])
+        # NEW: danh sách gợi ý sao chép + vật tư
+        for p in self.db.list_products_basic():
+            self.cb_clone.addItem(f"{p['product_code']} - {p['product_name']}", p['product_code'])
+        for m in self.db.list_materials():
+            self.cb_main_mat.addItem(f"{m['material_code']} - {m['material_name']}", m['material_code'])
         if not self.product_id:
+            # mặc định status = IDEATION
+            for i in range(self.cb_status.count()):
+                if self.cb_status.itemData(i) == 'IDEATION':
+                    self.cb_status.setCurrentIndex(i); break
             return
         row = self.db.query("SELECT id, product_code, product_name, sku, status, collection_id FROM dbo.products WHERE id=?", [self.product_id])
         if not row:
@@ -80,6 +110,23 @@ class ProductDialog(QDialog):
         self.image_bytes = None
         self.img.setText("Không có hình ảnh")
 
+    def _new_collection(self):
+        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã:")
+        if not ok or not code.strip(): return
+        name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên:")
+        if not ok2 or not name.strip(): return
+        try:
+            self.db.create_collection(code.strip(), name.strip())
+            # reload combobox và chọn ngay
+            self.cb_collection.clear(); self.cb_collection.addItem("-- Không có --", None)
+            for c in self.db.get_collections():
+                self.cb_collection.addItem(f"{c['code']} - {c['name']}", c['id'])
+            for i in range(self.cb_collection.count()):
+                if self.cb_collection.itemText(i).startswith(code.strip()+" "):
+                    self.cb_collection.setCurrentIndex(i); break
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}")
+
     def _save(self):
         code = self.ed_code.text().strip(); name = self.ed_name.text().strip(); sku = self.ed_sku.text().strip() or None
         status = self.cb_status.currentData(); coll_id = self.cb_collection.currentData()
@@ -96,6 +143,29 @@ class ProductDialog(QDialog):
             pid = self.db.query("SELECT id FROM dbo.products WHERE product_code=?", [code])
             if pid and self.image_bytes:
                 self.db.insert_primary_image(int(pid[0]["id"]), self.image_bytes)
+            # 1) nếu chọn sao chép BOM từ sản phẩm khác
+            clone_code = self.cb_clone.currentData()
+            if clone_code:
+                lines = self.db.active_bom_lines_of(clone_code)
+                if lines:
+                    self.db.bom_upsert(code, 1, f"Copy from {clone_code}", [
+                        {
+                            "material_code": r["material_code"],
+                            "per_unit_qty": float(r["per_unit_qty"]),
+                            "wastage_pct": float(r["wastage_pct"] or 0),
+                            "is_main_fabric": bool(r["is_main_fabric"])
+                        } for r in lines
+                    ])
+            # 2) nếu có chọn vải chính thủ công thì ghi BOM v1 (nếu đã copy BOM ở trên thì bỏ qua bước này)
+            elif self.cb_main_mat.currentData():
+                self.db.bom_upsert(code, 1, "BOM v1",
+                    [{
+                        "material_code": self.cb_main_mat.currentData(),
+                        "per_unit_qty": float(self.sb_qty.value()),
+                        "wastage_pct": float(self.sb_wast.value()),
+                        "is_main_fabric": True
+                    }]
+                )
             self.accept()
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Lưu thất bại: {e}")
@@ -116,9 +186,9 @@ class ProductListWidget(QWidget):
         tools.addWidget(QLabel("Tìm kiếm:"))
         self.ed = QLineEdit(); self.ed.setPlaceholderText("Mã hoặc tên sản phẩm")
         btn_find = QPushButton("Tìm"); btn_find.clicked.connect(self._load)
-        btn_add = QPushButton("Thêm"); btn_add.clicked.connect(self._add)
-        btn_edit = QPushButton("Sửa"); btn_edit.clicked.connect(self._edit)
-        btn_del = QPushButton("Xoá"); btn_del.clicked.connect(self._delete)
+        btn_add = QPushButton("Thêm"); btn_add.clicked.connect(self._act_new)
+        btn_edit = QPushButton("Sửa"); btn_edit.clicked.connect(lambda: self._act_edit_inline(self.tbl.currentRow()))
+        btn_del  = QPushButton("Xoá"); btn_del.clicked.connect(lambda: self._act_delete(self._row_id(self.tbl.currentRow())))
         tools.addWidget(self.ed); tools.addWidget(btn_find); tools.addStretch(1)
         tools.addWidget(btn_add); tools.addWidget(btn_edit); tools.addWidget(btn_del)
         lay.addLayout(tools)
@@ -150,6 +220,9 @@ class ProductListWidget(QWidget):
             self.tbl.setRowHeight(i, 72)
             # text columns
             self.tbl.setItem(i,1,QTableWidgetItem(r['product_code']))
+            it_code = self.tbl.item(i, 1)
+            if it_code and r.get('id') is not None:
+                it_code.setData(Qt.UserRole, int(r['id']))
             self.tbl.setItem(i,2,QTableWidgetItem(r['product_name']))
             self.tbl.setItem(i,3,QTableWidgetItem(r.get('sku') or ''))
             self.tbl.setItem(i,4,QTableWidgetItem(r.get('collection_code') or ''))
@@ -175,24 +248,22 @@ class ProductListWidget(QWidget):
         row = self.db.query("SELECT id FROM dbo.products WHERE product_code=?", [code])
         return int(row[0]['id']) if row else None
 
-    def _add(self):
+    def _act_new(self):
         dlg = ProductDialog(self.db)
         if dlg.exec_() == QDialog.Accepted:
             self._load()
 
-    def _edit(self):
-        pid = self._selected_product_id()
-        if not pid:
+    def _act_edit_inline(self, row: int):
+        pid = self._row_id(row)
+        if pid < 0:
             QMessageBox.information(self, "Chú ý", "Chọn 1 dòng để sửa")
             return
         dlg = ProductDialog(self.db, pid)
         if dlg.exec_() == QDialog.Accepted:
             self._load()
 
-    def _delete(self):
-        pid = self._selected_product_id()
-        if not pid:
-            QMessageBox.information(self, "Chú ý", "Chọn 1 dòng để xoá")
+    def _act_delete(self, pid: int):
+        if pid < 0:
             return
         if QMessageBox.question(self, "Xác nhận", "Xoá sản phẩm này?") != QMessageBox.Yes:
             return
@@ -231,3 +302,10 @@ class ProductListWidget(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Cập nhật thất bại: {e}")
             self.reload()
+
+    def _row_id(self, row: int) -> int:
+        if row < 0:
+            return -1
+        it = self.tbl.item(row, 1)  # đọc từ cột “Mã”
+        v = it.data(Qt.UserRole) if it else None
+        return int(v) if v is not None else -1

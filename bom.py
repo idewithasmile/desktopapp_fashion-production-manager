@@ -80,4 +80,4 @@ class BOMWidget(QWidget):
             self.sum.setRowHeight(r, row_h)
 
     def reload(self):
-        self._load()
+        self._load_bom()
