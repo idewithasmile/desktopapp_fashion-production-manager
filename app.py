@@ -1,6 +1,6 @@
 import sys
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, QInputDialog)
 from PySide6.QtGui import QFont, QAction
 from common import PREFS, apply_theme, BUS
 from settings import build_connection_string, get_theme
@@ -9,6 +9,7 @@ from kanban import KanbanBoard
 from products import ProductListWidget
 from bom import BOMWidget
 from inventory import InventoryWidget
+from backlog import CollectionBacklogWidget
 
 ORG = "UngDungDesktop"; APP = "FashionApp"
 
@@ -16,7 +17,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.db = None
-        self._ui(); self._connect_db(); self._tabs(); self._add_settings_menu()
+        self._ui(); self._connect_db(); self._tabs(); self._add_settings_menu();
         PREFS.changed.connect(self._on_pref_changed)
         BUS.data_changed.connect(self._on_data_changed)
 
@@ -43,6 +44,51 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
 
+    def _pick_collection(self, title="Chọn bộ sưu tập"):
+        cols = self.db.get_collections()
+        if not cols:
+            QMessageBox.information(self, "Thông báo", "Chưa có bộ sưu tập nào."); return None
+        items = [f"{c['code']} — {c['name']}" for c in cols]
+        idx, ok = QInputDialog.getItem(self, title, "Bộ sưu tập:", items, 0, False)
+        if not ok: return None
+        picked = cols[items.index(idx)]
+        return picked  # dict: id, code, name
+
+    def _coll_add(self):
+        code, ok = QInputDialog.getText(self, "Thêm bộ sưu tập", "Mã:")
+        if not ok or not code.strip(): return
+        name, ok2 = QInputDialog.getText(self, "Thêm bộ sưu tập", "Tên:")
+        if not ok2 or not name.strip(): return
+        try:
+            self.db.collection_create(code.strip(), name.strip())
+            self.tab_kanban._load_collections(); self.tab_kanban.reload()
+            self.statusBar().showMessage("Đã thêm bộ sưu tập")
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e))
+
+    def _coll_rename(self):
+        col = self._pick_collection("Đổi tên bộ sưu tập")
+        if not col: return
+        new_name, ok = QInputDialog.getText(self, "Đổi tên", "Tên mới:", text=col["name"])
+        if not ok or not new_name.strip(): return
+        try:
+            self.db.collection_rename(col["id"], new_name.strip())
+            self.tab_kanban._load_collections(); self.tab_kanban.reload()
+            self.statusBar().showMessage("Đã đổi tên bộ sưu tập")
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e))
+
+    def _coll_delete(self):
+        col = self._pick_collection("Xóa bộ sưu tập")
+        if not col: return
+        if QMessageBox.question(self, "Xác nhận", f"Xóa '{col['code']} — {col['name']}'? Sản phẩm trong bộ này sẽ về trạng thái không thuộc bộ sưu tập.") != QMessageBox.Yes:
+            return
+        try:
+            self.db.collection_delete(col["id"])
+            self.tab_kanban._load_collections(); self.tab_kanban.reload()
+            self.statusBar().showMessage("Đã xóa bộ sưu tập")
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e))
 
     def _on_pref_changed(self, k, v):
         if k == "theme":
@@ -66,11 +112,12 @@ class MainWindow(QMainWindow):
         self.tab_products = ProductListWidget(self.db)
         self.tab_bom = BOMWidget(self.db)
         self.tab_inventory = InventoryWidget(self.db)
-
+        self.tab_backlog = CollectionBacklogWidget(self.db)
         self.tabs.addTab(self.tab_kanban, "📋 Kanban")
         self.tabs.addTab(self.tab_products, "📦 Sản phẩm")
-        self.tabs.addTab(self.tab_bom, "🔧 BOM & Định mức")
+        self.tabs.addTab(self.tab_bom, "BOM")
         self.tabs.addTab(self.tab_inventory, "📊 Tồn kho")
+        self.tabs.addTab(self.tab_backlog, "Backlog bộ sưu tập")
         BUS.data_changed.connect(self._on_data_changed)
 
     def _on_data_changed(self, entity: str, action: str, ids: list, fields: dict):

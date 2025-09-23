@@ -1,7 +1,8 @@
 from typing import Dict, List
 from PySide6.QtCore import Qt, QMimeData, QTimer, QPoint
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy)
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy, QComboBox
+)
 from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor
 from models import ProductInfo
 from common import STATUSES, STATUS_BG, PREFS, BUS
@@ -278,9 +279,13 @@ class KanbanBoard(QWidget):
 
     def _ui(self):
         root = QVBoxLayout(self)
-        tools = QHBoxLayout();
+        tools = QHBoxLayout()
+        self.cb_coll = QComboBox()
+        self.cb_coll.addItem("Tất cả bộ sưu tập", None)
+        self.cb_coll.currentIndexChanged.connect(self.reload)
         btn_refresh = QPushButton("Làm mới"); btn_refresh.clicked.connect(self.reload)
-        tools.addWidget(btn_refresh); tools.addStretch(1)
+        tools.addWidget(QLabel("Bộ sưu tập:")); tools.addWidget(self.cb_coll)
+        tools.addStretch(1); tools.addWidget(btn_refresh)
         root.addLayout(tools)
         self.row = QHBoxLayout()
         self.row.setContentsMargins(8, 0, 8, 8)
@@ -290,11 +295,26 @@ class KanbanBoard(QWidget):
             col = KanbanColumn(code, label, self._handle_drop)
             self.columns[code] = col
             self.row.addWidget(col, 1)
+        self._load_collections()
+
+    def _load_collections(self):
+        cur = self.cb_coll.currentData()
+        self.cb_coll.blockSignals(True)
+        self.cb_coll.clear(); self.cb_coll.addItem("Tất cả bộ sưu tập", None)
+        for c in self.db.get_collections():
+            self.cb_coll.addItem(f"{c['code']} — {c['name']}", c['id'])
+        # khôi phục lựa chọn cũ nếu có
+        if cur is not None:
+            for i in range(self.cb_coll.count()):
+                if self.cb_coll.itemData(i) == cur:
+                    self.cb_coll.setCurrentIndex(i); break
+        self.cb_coll.blockSignals(False)
 
     def reload(self):
         for col in self.columns.values():
             col.clear_cards()
-        rows = self.db.kanban_products()
+        coll_id = self.cb_coll.currentData()
+        rows = self.db.kanban_products(coll_id)
         for r in rows:
             p = ProductInfo(
                 id=int(r["id"]),
@@ -316,6 +336,7 @@ class KanbanBoard(QWidget):
             self.columns.get(p.status, self.columns[STATUSES[0][0]]).add_card(card)
 
     def _on_products_changed(self, entity, action, ids, fields):
+        self._load_collections()
         self.reload()
 
     def _handle_drop(self, product_id: int, new_status: str):

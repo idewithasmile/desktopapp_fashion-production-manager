@@ -28,64 +28,51 @@ class DatabaseManager:
         self.execute(sql, params)
 
     # --------------------- domain helpers ----------------
-    def get_collections(self) -> List[Dict[str, Any]]:
-        return self.query("SELECT id, code, name FROM dbo.collections WHERE active=1 ORDER BY code")
-
-    def upsert_product(self, code: str, name: str, sku: str | None, status: str) -> None:
-        self.exec_proc("sp_upsert_product", [code, name, sku, status])
-
-    def get_product_by_id(self, product_id: int) -> Dict[str, Any] | None:
-        rows = self.query("SELECT * FROM dbo.products WHERE id=?", [product_id])
-        return rows[0] if rows else None
-
-    def set_product_status_by_id(self, product_id: int, new_status: str) -> None:
-        self.execute("UPDATE dbo.products SET status=? WHERE id=?", [new_status, product_id])
-        notify_product_change("status_changed", [product_id], {"status": new_status})
-
-    def update_product_field(self, product_id: int, field: str, value):
-        self.execute(f"UPDATE dbo.products SET {field}=? WHERE id=?", [value, product_id])
-        notify_product_change("updated", [product_id], {field: value})
-
-    def delete_product_by_id(self, product_id: int) -> None:
-        # Xoá cứng. Nếu có ràng buộc khoá ngoại, SQL sẽ báo lỗi -> UI sẽ hiển thị.
-        self.execute("DELETE FROM dbo.products WHERE id=?", [product_id])
-        notify_product_change("deleted", [product_id])
-
-    def insert_primary_image(self, product_id: int, image_bytes: bytes) -> None:
-        self.execute(
-            """
-            DELETE FROM dbo.product_images WHERE product_id=?;
-            INSERT INTO dbo.product_images(product_id, is_primary, mime, bytes, thumb)
-            VALUES(?, 1, 'image/jpeg', ?, ?);
-            """,
-            [product_id, product_id, image_bytes, image_bytes],
-        )
-
-    def kanban_products(self) -> List[Dict[str, Any]]:
-        sql = (
-            """
-            SELECT DISTINCT 
-                p.id, p.product_code, p.product_name, p.sku, p.status,
-                p.progress_pct, p.collection_id,
-                c.code AS collection_code, c.name AS collection_name,
-                mf.material_name AS main_fabric,
-                mf.fabric_supplier_name,
-                bl.per_unit_qty,
-                '' AS production_qty,
-                f.factory_name,
-                img.thumb AS image_data
-            FROM dbo.v_products_with_progress p
-            LEFT JOIN dbo.collections c ON c.id = p.collection_id
-            LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id
-            LEFT JOIN dbo.product_boms b ON b.product_id = p.id AND b.is_active = 1
-            LEFT JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id AND bl.is_main_fabric = 1
-            LEFT JOIN dbo.work_orders wo ON wo.product_id = p.id
-            LEFT JOIN dbo.factories f ON f.id = wo.factory_id
-            LEFT JOIN dbo.v_product_primary_image img ON img.product_id = p.id
-            ORDER BY p.product_code
-            """
-        )
+    def get_collections(self):
+        sql = "SELECT id, code, name FROM dbo.collections WHERE active=1 ORDER BY code"
         return self.query(sql)
+
+    def collection_create(self, code: str, name: str):
+        self.exec_proc("usp_collection_create", [code, name])
+
+    def collection_rename(self, collection_id: int, new_name: str):
+        self.execute("UPDATE dbo.collections SET name=? WHERE id=?", [new_name, collection_id])
+
+    def collection_delete(self, collection_id: int):
+        self.exec_proc("usp_collection_delete", [collection_id])
+
+    def kanban_products(self, collection_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        where = "WHERE p.collection_id=?" if collection_id else ""
+        params = [collection_id] if collection_id else []
+
+        sql = f"""
+        SELECT 
+            p.id, p.product_code, p.product_name, p.sku, p.status,
+            p.progress_pct, p.collection_id,
+            c.code AS collection_code, c.name AS collection_name,
+            mf.material_name AS main_fabric,
+            mf.fabric_supplier_name,
+            bl.per_unit_qty,
+            wo.planned_qty AS production_qty,
+            f.factory_name,
+            img.thumb AS image_data
+        FROM dbo.v_products_with_progress p
+        LEFT JOIN dbo.collections c ON c.id = p.collection_id
+        LEFT JOIN dbo.product_boms b ON b.product_id = p.id AND b.is_active = 1
+        LEFT JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id AND bl.is_main_fabric = 1
+        LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id
+        OUTER APPLY (
+            SELECT TOP 1 w.planned_qty, w.factory_id
+            FROM dbo.work_orders w
+            WHERE w.product_id = p.id
+            ORDER BY w.created_at DESC
+        ) wo
+        LEFT JOIN dbo.factories f ON f.id = wo.factory_id
+        LEFT JOIN dbo.v_product_primary_image img ON img.product_id = p.id
+        {where}
+        ORDER BY p.status, p.collection_id, p.collection_order, p.product_code
+        """
+        return self.query(sql, params)
 
     def search_products(self, term: str) -> list[dict]:
         like = f"%{term}%" if term else "%"
@@ -112,19 +99,34 @@ class DatabaseManager:
         return self.query(sql, [like, like])
 
     def product_bom(self, product_code: str) -> List[Dict[str, Any]]:
-        sql = (
-            """
-            SELECT m.material_code, m.material_name, m.material_type, m.unit,
-                   bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
-            FROM dbo.products p
-            JOIN dbo.product_boms b ON b.product_id = p.id AND b.is_active = 1
-            JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
-            JOIN dbo.materials m ON m.id = bl.material_id
-            WHERE p.product_code = ?
-            ORDER BY bl.is_main_fabric DESC, m.material_name
-            """
-        )
+        sql = """
+        SELECT m.material_code, m.material_name, m.material_type, m.unit,
+               bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
+        FROM dbo.products p
+        JOIN dbo.product_boms b ON b.product_id=p.id AND b.is_active=1
+        JOIN dbo.product_bom_lines bl ON bl.bom_id=b.id
+        JOIN dbo.materials m ON m.id=bl.material_id
+        WHERE p.product_code=?
+        ORDER BY bl.is_main_fabric DESC, m.material_name
+        """
         return self.query(sql, [product_code])
+
+    def get_max_bom_version(self, product_code: str) -> int:
+        sql = """
+        SELECT COALESCE(MAX(b.version_no), 0) AS max_ver
+        FROM dbo.product_boms b
+        JOIN dbo.products p ON p.id=b.product_id
+        WHERE p.product_code=?
+        """
+        rows = self.query(sql, [product_code])
+        return int(rows[0]["max_ver"]) if rows else 0
+
+    def material_by_code(self, material_code: str):
+        rows = self.query(
+            "SELECT material_code, material_name, material_type, unit FROM dbo.materials WHERE material_code=?",
+            [material_code],
+        )
+        return rows[0] if rows else None
 
     def material_onhand(self):
         sql = (
@@ -178,5 +180,68 @@ class DatabaseManager:
         import json
         self.exec_proc("sp_bom_upsert", [product_code, version_no, note, json.dumps(lines, ensure_ascii=False)])
 
-    def create_collection(self, code: str, name: str):
-        self.exec_proc("usp_collection_create", [code, name])
+    def upsert_product(self, code: str, name: str, sku: str | None, status: str) -> None:
+        """Tạo/cập nhật sản phẩm. Mặc định proc đặt status IDEATION khi tạo mới."""
+        self.exec_proc("sp_upsert_product", [code, name, sku, status])
+
+    def set_product_status_by_id(self, product_id: int, new_status: str) -> None:
+        """Đổi trạng thái khi kéo-thả trên Kanban."""
+        self.execute("UPDATE dbo.products SET status=? WHERE id=?", [new_status, product_id])
+        notify_product_change("status_changed", [product_id], {"status": new_status})
+
+    def insert_primary_image(self, product_id: int, image_bytes: bytes) -> None:
+        """Ghi ảnh chính cho sản phẩm. Tự dò tên cột dữ liệu ảnh."""
+        import pyodbc
+        with self.connect() as cn:
+            cur = cn.cursor()
+            # hạ cờ primary cũ
+            try:
+                cur.execute("UPDATE dbo.product_images SET is_primary=0 WHERE product_id=?", product_id)
+            except pyodbc.ProgrammingError:
+                pass
+            # dò tên cột ảnh
+            cols = [r["name"] for r in self.query(
+                "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.product_images')"
+            )]
+            for col in ("image", "data", "img", "content", "blob", "bytes"):
+                if col in cols:
+                    img_col = col
+                    break
+            else:
+                raise RuntimeError("Không tìm thấy cột dữ liệu ảnh trong dbo.product_images")
+            # chèn ảnh
+            if "is_primary" in cols:
+                cur.execute(f"INSERT INTO dbo.product_images(product_id,{img_col},is_primary) VALUES (?,?,1)",
+                            (product_id, pyodbc.Binary(image_bytes)))
+            else:
+                cur.execute(f"INSERT INTO dbo.product_images(product_id,{img_col}) VALUES (?,?)",
+                            (product_id, pyodbc.Binary(image_bytes)))
+
+    def list_unassigned_products(self):
+        return self.query(
+            "SELECT id, product_code, product_name FROM dbo.products WHERE collection_id IS NULL ORDER BY product_code"
+        )
+
+    def list_products_in_collection(self, collection_id: int):
+        return self.query(
+            "SELECT id, product_code, product_name, collection_order "
+            "FROM dbo.products WHERE collection_id=? ORDER BY collection_order, product_code",
+            [collection_id],
+        )
+
+    def assign_products_to_collection(self, collection_id: int, product_ids: list[int]):
+        import json
+        self.exec_proc("usp_assign_products_to_collection", [collection_id, json.dumps(product_ids)])
+        notify_product_change("collection_assigned", product_ids, {"collection_id": collection_id})
+
+    def remove_products_from_collection(self, product_ids: list[int]):
+        if not product_ids:
+            return
+        qs = ",".join("?" for _ in product_ids)
+        self.execute(f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({qs})", product_ids)
+        notify_product_change("collection_removed", product_ids, {})
+
+    def reorder_collection(self, collection_id: int, ordered_product_ids: list[int]):
+        import json
+        self.exec_proc("usp_reorder_collection", [collection_id, json.dumps(ordered_product_ids)])
+        notify_product_change("collection_reordered", ordered_product_ids, {"collection_id": collection_id})
