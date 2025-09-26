@@ -280,13 +280,27 @@ def apply_theme(app, name: str):
 
 class EventBus(QObject):
     data_changed = Signal(str, str, list, dict)  # entity, action, ids, fields
+
 BUS = EventBus()
 
-def notify_product_change(action: str, ids, fields=None):
-    BUS.data_changed.emit("products", action, list(ids), fields or {})
+def notify(entity: str, action: str, ids=None, fields=None):
+    BUS.data_changed.emit(entity, action, ids or [], fields or {})
 
-def notify(entity: str, action: str, ids: list[int], fields: dict):
-    BUS.data_changed.emit(entity, action, ids, fields)
+def notify_product_change(*args):
+    """
+    Chấp nhận cả 2 kiểu gọi:
+      - notify_product_change(action, ids=None, fields=None)
+      - notify_product_change(entity, action, ids, fields)
+    """
+    if not args:
+        return
+    if len(args) >= 4:
+        entity, action, ids, fields = args[0], args[1], args[2], args[3]
+    else:
+        entity, action = "products", args[0]
+        ids    = args[1] if len(args) > 1 else []
+        fields = args[2] if len(args) > 2 else {}
+    notify(entity, action, ids, fields)
 
 def connect_once(signal, slot, owner):
     key = f"_bus_{slot.__name__}_connected"
