@@ -2,6 +2,7 @@ import pyodbc
 from typing import Any, Dict, Iterable, List, Optional
 from settings import build_connection_string
 from common import notify_product_change, notify
+import json
 
 class DatabaseManager:
     def __init__(self, conn_str: str):
@@ -149,9 +150,9 @@ class DatabaseManager:
         SELECT m.material_code, m.material_name, m.material_type, m.unit,
                bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
         FROM dbo.products p
-        JOIN dbo.product_boms b ON b.product_id=p.id AND b.is_active=1
-        JOIN dbo.product_bom_lines bl ON bl.bom_id=b.id
-        JOIN dbo.materials m ON m.id=bl.material_id
+        JOIN dbo.product_boms b ON b.product_id = p.id AND b.is_active = 1
+        JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
+        JOIN dbo.materials m ON m.id = bl.material_id
         WHERE p.product_code=?
         ORDER BY bl.is_main_fabric DESC, m.material_name
         """
@@ -231,7 +232,7 @@ class DatabaseManager:
         self.exec_proc("sp_upsert_product", [code, name, sku, status])
         pid_row = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
         if pid_row:
-            notify("products", "upsert", [int(pid_row[0]["id"])], {"code": code})
+            notify_product_change("products", "upsert", [int(pid_row[0]["id"])], {"code": code})
 
     def set_product_status_by_id(self, product_id: int, new_status: str) -> None:
         """Đổi trạng thái khi kéo-thả trên Kanban."""
@@ -266,22 +267,45 @@ class DatabaseManager:
             [collection_id],
         )
 
-    def assign_products_to_collection(self, collection_id: int, product_ids: list[int]):
-        import json
-        self.exec_proc("usp_assign_products_to_collection", [collection_id, json.dumps(product_ids)])
-        notify_product_change("collection_assigned", product_ids, {"collection_id": collection_id})
-        notify("products", "collection_assigned", product_ids, {"collection_id": collection_id})
-
-    def remove_products_from_collection(self, product_ids: list[int]):
+    def assign_products_to_collection(self, collection_id: int, product_ids: List[int]):
         if not product_ids:
             return
-        qs = ",".join("?" for _ in product_ids)
-        self.execute(f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({qs})", product_ids)
-        notify_product_change("collection_removed", product_ids, {})
+        with self.connect() as cn:
+            cur = cn.cursor()
+            base = cur.execute(
+                "SELECT COALESCE(MAX(collection_order), 0) FROM dbo.products WHERE collection_id=?",
+                (collection_id,)
+            ).fetchval() or 0
+            for i, pid in enumerate(product_ids, start=1):
+                cur.execute(
+                    "UPDATE dbo.products SET collection_id=?, collection_order=? WHERE id=?",
+                    (collection_id, base + i, pid)
+                )
+            cn.commit()
+        notify("products", "collection_assigned", product_ids, {"collection_id": collection_id})
+
+    def remove_products_from_collection(self, product_ids: List[int]):
+        if not product_ids:
+            return
+        marks = ",".join("?" * len(product_ids))
+        with self.connect() as cn:
+            cur = cn.cursor()
+            cur.execute(
+                f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({marks})",
+                product_ids
+            )
+            cn.commit()
         notify("products", "collection_removed", product_ids, {})
 
-    def reorder_collection(self, collection_id: int, ordered_product_ids: list[int]):
-        import json
-        self.exec_proc("usp_reorder_collection", [collection_id, json.dumps(ordered_product_ids)])
-        notify_product_change("collection_reordered", ordered_product_ids, {"collection_id": collection_id})
+    def reorder_collection(self, collection_id: int, ordered_product_ids: List[int]):
+        if not ordered_product_ids:
+            return
+        with self.connect() as cn:
+            cur = cn.cursor()
+            for idx, pid in enumerate(ordered_product_ids, start=1):
+                cur.execute(
+                    "UPDATE dbo.products SET collection_order=? WHERE id=? AND collection_id=?",
+                    (idx, pid, collection_id)
+                )
+            cn.commit()
         notify("products", "collection_reordered", ordered_product_ids, {"collection_id": collection_id})
