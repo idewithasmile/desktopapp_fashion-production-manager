@@ -285,3 +285,12 @@ BUS = EventBus()
 def notify_product_change(action: str, ids, fields=None):
     BUS.data_changed.emit("products", action, list(ids), fields or {})
 
+def notify(entity: str, action: str, ids: list[int], fields: dict):
+    BUS.data_changed.emit(entity, action, ids, fields)
+
+def connect_once(signal, slot, owner):
+    key = f"_bus_{slot.__name__}_connected"
+    if not getattr(owner, key, False):
+        signal.connect(slot)
+        setattr(owner, key, True)
+

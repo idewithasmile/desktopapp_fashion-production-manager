@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QTableWidget, QTableWidgetItem, QPushButton, QTabWidget
 from PySide6.QtGui import QColor
 from db import DatabaseManager
-from common import PREFS
+from common import PREFS, BUS
 
 class InventoryWidget(QWidget):
     def __init__(self, db: DatabaseManager):
@@ -9,6 +9,9 @@ class InventoryWidget(QWidget):
         self.db = db
         self._ui(); self.load()
         PREFS.changed.connect(self._on_prefs_changed)
+        if not getattr(self, "_bus_connected", False):
+            BUS.data_changed.connect(self.reload)
+            self._bus_connected = True
 
     def _ui(self):
         lay = QVBoxLayout(self)
@@ -34,7 +37,10 @@ class InventoryWidget(QWidget):
         self._load_materials(); self._load_products()
 
     def reload(self):
-        self._load()
+        self.load()
+
+    def _load(self):
+        self.load()
 
     def _load_materials(self):
         rows = self.db.material_onhand()

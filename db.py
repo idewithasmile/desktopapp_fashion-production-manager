@@ -1,7 +1,7 @@
 import pyodbc
 from typing import Any, Dict, Iterable, List, Optional
 from settings import build_connection_string
-from common import notify_product_change
+from common import notify_product_change, notify
 
 class DatabaseManager:
     def __init__(self, conn_str: str):
@@ -23,22 +23,68 @@ class DatabaseManager:
             cn.cursor().execute(sql, params or [])
 
     def exec_proc(self, name: str, params: Iterable[Any] | None = None) -> None:
-        placeholders = ",".join(["?" for _ in (params or [])])
-        sql = f"EXEC dbo.{name} {placeholders}" if placeholders else f"EXEC dbo.{name}"
-        self.execute(sql, params)
+        plist = list(params or [])
+        placeholders = ",".join(["?" for _ in plist])
+        sql = f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}"
+        with self.connect() as cn:
+            cn.autocommit = True
+            cur = cn.cursor()
+            cur.execute(sql, plist)
 
     # --------------------- domain helpers ----------------
     def get_collections(self):
         sql = "SELECT id, code, name FROM dbo.collections WHERE active=1 ORDER BY code"
         return self.query(sql)
 
-    def collection_create(self, code: str, name: str):
-        self.exec_proc("usp_collection_create", [code, name])
+    def _proc_exists(self, name: str) -> bool:
+        rows = self.query("SELECT 1 FROM sys.objects WHERE type='P' AND name=?", [name])
+        return bool(rows)
+
+    def collection_create(self, code: str, name: str) -> None:
+        code = (code or "").strip()
+        name = (name or "").strip()
+        if not code or not name:
+            raise ValueError("Mã và Tên không được rỗng")
+
+        try:
+            if self._proc_exists("usp_collection_create"):
+                self.exec_proc("usp_collection_create", [code, name]);
+                notify("collections", "create", [], {"code": code});
+                return
+            if self._proc_exists("sp_collection_create"):
+                self.exec_proc("sp_collection_create", [code, name]);
+                notify("collections", "create", [], {"code": code});
+                return
+
+            # Fallback: INSERT trực tiếp
+            cols = [r["name"] for r in self.query(
+                "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.collections')")]
+            with self.connect() as cn:
+                cur = cn.cursor()
+                if "active" in cols:
+                    cur.execute("INSERT INTO dbo.collections(code,name,active) VALUES (?,?,1)", (code, name))
+                else:
+                    cur.execute("INSERT INTO dbo.collections(code,name) VALUES (?,?)", (code, name))
+            notify("collections", "create", [], {"code": code})
+        except pyodbc.IntegrityError as e:
+            msg = str(e)
+            if "2627" in msg or "2601" in msg or "UNIQUE" in msg.upper():
+                raise RuntimeError("Mã bộ sưu tập đã tồn tại")
+            raise
 
     def collection_rename(self, collection_id: int, new_name: str):
         self.execute("UPDATE dbo.collections SET name=? WHERE id=?", [new_name, collection_id])
+        notify("collections", "rename", [collection_id], {"name": new_name})
 
     def collection_delete(self, collection_id: int):
+        self.exec_proc("usp_collection_delete", [collection_id])
+        notify("collections", "delete", [collection_id], {})
+
+    def collection_delete_safe(self, collection_id: int):
+        row = self.query("SELECT COUNT(1) AS n FROM dbo.products WHERE collection_id=?", [collection_id])
+        n = int(row[0]["n"]) if row else 0
+        if n > 0:
+            raise RuntimeError("Bộ sưu tập không rỗng")
         self.exec_proc("usp_collection_delete", [collection_id])
 
     def kanban_products(self, collection_id: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -183,39 +229,30 @@ class DatabaseManager:
     def upsert_product(self, code: str, name: str, sku: str | None, status: str) -> None:
         """Tạo/cập nhật sản phẩm. Mặc định proc đặt status IDEATION khi tạo mới."""
         self.exec_proc("sp_upsert_product", [code, name, sku, status])
+        pid_row = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
+        if pid_row:
+            notify("products", "upsert", [int(pid_row[0]["id"])], {"code": code})
 
     def set_product_status_by_id(self, product_id: int, new_status: str) -> None:
         """Đổi trạng thái khi kéo-thả trên Kanban."""
         self.execute("UPDATE dbo.products SET status=? WHERE id=?", [new_status, product_id])
         notify_product_change("status_changed", [product_id], {"status": new_status})
 
-    def insert_primary_image(self, product_id: int, image_bytes: bytes) -> None:
-        """Ghi ảnh chính cho sản phẩm. Tự dò tên cột dữ liệu ảnh."""
+    def insert_primary_image(self, product_id: int, image_bytes: bytes | None, mime: str | None = None, thumb_bytes: bytes | None = None) -> None:
+        if not image_bytes:
+            return
         import pyodbc
+        mime = mime or "image/jpeg"
         with self.connect() as cn:
             cur = cn.cursor()
-            # hạ cờ primary cũ
-            try:
-                cur.execute("UPDATE dbo.product_images SET is_primary=0 WHERE product_id=?", product_id)
-            except pyodbc.ProgrammingError:
-                pass
-            # dò tên cột ảnh
-            cols = [r["name"] for r in self.query(
-                "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.product_images')"
-            )]
-            for col in ("image", "data", "img", "content", "blob", "bytes"):
-                if col in cols:
-                    img_col = col
-                    break
-            else:
-                raise RuntimeError("Không tìm thấy cột dữ liệu ảnh trong dbo.product_images")
-            # chèn ảnh
-            if "is_primary" in cols:
-                cur.execute(f"INSERT INTO dbo.product_images(product_id,{img_col},is_primary) VALUES (?,?,1)",
-                            (product_id, pyodbc.Binary(image_bytes)))
-            else:
-                cur.execute(f"INSERT INTO dbo.product_images(product_id,{img_col}) VALUES (?,?)",
-                            (product_id, pyodbc.Binary(image_bytes)))
+            cur.execute("DELETE FROM dbo.product_images WHERE product_id=?", product_id)
+            cur.execute(
+                """
+                INSERT INTO dbo.product_images(product_id, is_primary, mime, bytes, thumb)
+                VALUES(?, 1, ?, ?, ?)
+                """,
+                (product_id, mime, pyodbc.Binary(image_bytes), pyodbc.Binary(thumb_bytes or image_bytes)),
+            )
 
     def list_unassigned_products(self):
         return self.query(
@@ -233,6 +270,7 @@ class DatabaseManager:
         import json
         self.exec_proc("usp_assign_products_to_collection", [collection_id, json.dumps(product_ids)])
         notify_product_change("collection_assigned", product_ids, {"collection_id": collection_id})
+        notify("products", "collection_assigned", product_ids, {"collection_id": collection_id})
 
     def remove_products_from_collection(self, product_ids: list[int]):
         if not product_ids:
@@ -240,8 +278,10 @@ class DatabaseManager:
         qs = ",".join("?" for _ in product_ids)
         self.execute(f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({qs})", product_ids)
         notify_product_change("collection_removed", product_ids, {})
+        notify("products", "collection_removed", product_ids, {})
 
     def reorder_collection(self, collection_id: int, ordered_product_ids: list[int]):
         import json
         self.exec_proc("usp_reorder_collection", [collection_id, json.dumps(ordered_product_ids)])
         notify_product_change("collection_reordered", ordered_product_ids, {"collection_id": collection_id})
+        notify("products", "collection_reordered", ordered_product_ids, {"collection_id": collection_id})

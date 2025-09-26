@@ -3,12 +3,13 @@ from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
-    QDoubleSpinBox, QInputDialog
+    QDoubleSpinBox, QInputDialog, QMenu
 )
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QAction, QPixmap
 from db import DatabaseManager
 from models import ProductInfo
 from common import STATUSES, PREFS, BUS
+from mimetypes import guess_type
 
 class ProductDialog(QDialog):
     def __init__(self, db: DatabaseManager, product_id: Optional[int] = None):
@@ -16,6 +17,7 @@ class ProductDialog(QDialog):
         self.db = db
         self.product_id = product_id
         self.image_bytes: Optional[bytes] = None
+        self.image_mime: Optional[str] = None
         self.setWindowTitle("Chỉnh sửa sản phẩm" if product_id else "Thêm sản phẩm")
         self.setMinimumWidth(520)
         self._ui(); self._load()
@@ -90,11 +92,15 @@ class ProductDialog(QDialog):
             if self.cb_collection.itemData(i) == r.get("collection_id"):
                 self.cb_collection.setCurrentIndex(i); break
         # image
-        img = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=?", [self.product_id])
+        img = self.db.query(
+            "SELECT TOP 1 mime, thumb FROM dbo.v_product_primary_image WHERE product_id=?",
+            [self.product_id]
+        )
         if img:
             b = img[0].get("thumb")
             if b:
                 self.image_bytes = b
+                self.image_mime = (img[0].get("mime") or "image/jpeg")
                 px = QPixmap(); px.loadFromData(b); self.img.setPixmap(px.scaled(218,158, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _pick(self):
@@ -103,11 +109,13 @@ class ProductDialog(QDialog):
             return
         with open(fn, "rb") as f:
             self.image_bytes = f.read()
+        self.image_mime = guess_type(fn)[0] or "image/jpeg"
         px = QPixmap(); px.loadFromData(self.image_bytes)
         self.img.setPixmap(px.scaled(218,158, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _rm(self):
         self.image_bytes = None
+        self.image_mime = None
         self.img.setText("Không có hình ảnh")
 
     def _new_collection(self):
@@ -116,14 +124,11 @@ class ProductDialog(QDialog):
         name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên:")
         if not ok2 or not name.strip(): return
         try:
-            self.db.create_collection(code.strip(), name.strip())
-            # reload combobox và chọn ngay
+            self.db.collection_create(code.strip(), name.strip())
             self.cb_collection.clear(); self.cb_collection.addItem("-- Không có --", None)
             for c in self.db.get_collections():
                 self.cb_collection.addItem(f"{c['code']} - {c['name']}", c['id'])
-            for i in range(self.cb_collection.count()):
-                if self.cb_collection.itemText(i).startswith(code.strip()+" "):
-                    self.cb_collection.setCurrentIndex(i); break
+            self.statusBar().showMessage("Đã thêm bộ sưu tập")
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}")
 
@@ -142,7 +147,7 @@ class ProductDialog(QDialog):
             # ảnh
             pid = self.db.query("SELECT id FROM dbo.products WHERE product_code=?", [code])
             if pid and self.image_bytes:
-                self.db.insert_primary_image(int(pid[0]["id"]), self.image_bytes)
+                self.db.insert_primary_image(int(pid[0]["id"]), self.image_bytes, self.image_mime)
             # 1) nếu chọn sao chép BOM từ sản phẩm khác
             clone_code = self.cb_clone.currentData()
             if clone_code:
@@ -186,11 +191,9 @@ class ProductListWidget(QWidget):
         tools.addWidget(QLabel("Tìm kiếm:"))
         self.ed = QLineEdit(); self.ed.setPlaceholderText("Mã hoặc tên sản phẩm")
         btn_find = QPushButton("Tìm"); btn_find.clicked.connect(self._load)
-        btn_add = QPushButton("Thêm"); btn_add.clicked.connect(self._act_new)
-        btn_edit = QPushButton("Sửa"); btn_edit.clicked.connect(lambda: self._act_edit_inline(self.tbl.currentRow()))
-        btn_del  = QPushButton("Xoá"); btn_del.clicked.connect(lambda: self._act_delete(self._row_id(self.tbl.currentRow())))
+        btn_add  = QPushButton("Thêm sản phẩm mới"); btn_add.clicked.connect(self._act_new)
         tools.addWidget(self.ed); tools.addWidget(btn_find); tools.addStretch(1)
-        tools.addWidget(btn_add); tools.addWidget(btn_edit); tools.addWidget(btn_del)
+        tools.addWidget(btn_add)
         lay.addLayout(tools)
         # table
         self.tbl = QTableWidget(); self.tbl.setColumnCount(10)
@@ -200,6 +203,8 @@ class ProductListWidget(QWidget):
         self.tbl.verticalHeader().setDefaultSectionSize(72)
         self.tbl.setIconSize(QSize(64,64))
         self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl.customContextMenuRequested.connect(self._ctx_menu)
         lay.addWidget(self.tbl)
 
     def _rows(self):
@@ -309,3 +314,14 @@ class ProductListWidget(QWidget):
         it = self.tbl.item(row, 1)  # đọc từ cột “Mã”
         v = it.data(Qt.UserRole) if it else None
         return int(v) if v is not None else -1
+
+    def _ctx_menu(self, pos):
+        row = self.tbl.indexAt(pos).row()
+        if row < 0: return
+        m = QMenu(self)
+        act_edit = QAction("Sửa", self)
+        act_del  = QAction("Xóa", self)
+        act_edit.triggered.connect(lambda: self._act_edit_inline(row))
+        act_del.triggered.connect(lambda: self._act_delete(self._row_id(row)))
+        m.addAction(act_edit); m.addAction(act_del)
+        m.exec_(self.tbl.viewport().mapToGlobal(pos))
