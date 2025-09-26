@@ -1,6 +1,6 @@
 import sys
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, QInputDialog)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, QInputDialog, QSizePolicy)
 from PySide6.QtGui import QFont, QAction
 from common import PREFS, apply_theme, BUS
 from settings import build_connection_string, get_theme
@@ -23,13 +23,18 @@ class MainWindow(QMainWindow):
 
     def _ui(self):
         self.setWindowTitle("NAI n' MUSE Fashion Management System")
-        self.showMaximized()
+        self.setMinimumSize(1024, 640)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.setWindowState(self.windowState() | Qt.WindowMaximized)
         cw = QWidget(); self.setCentralWidget(cw)
+        cw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         lay = QVBoxLayout(cw)
         row = QHBoxLayout()
 
         lay.addLayout(row)
         self.tabs = QTabWidget()
+        self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         lay.addWidget(self.tabs)
         self.statusBar().showMessage("Sẵn sàng")
 

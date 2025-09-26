@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 from typing import Optional, Callable
 
-from PySide6.QtCore import Qt, Signal, QMimeData, QPoint
+from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer
 from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from db import DatabaseManager
 from products import ProductDialog
+from common import BUS
 
 
 # ---------- Drag & Drop capable list ----------
@@ -225,7 +226,28 @@ class BacklogBoard(QWidget):
         super().__init__()
         self.db = db
         self.sections: list[CollectionSection] = []
+        self._reload_pending = False
         self._ui()
+        self.reload_all()
+        self._bus_connect()
+
+    def _bus_connect(self):
+        try:
+            BUS.data_changed.disconnect(self._on_bus)
+        except Exception:
+            pass
+        BUS.data_changed.connect(self._on_bus)
+
+    def _on_bus(self, entity, action, ids, fields):
+        if entity not in ("products", "collections"):
+            return
+        if self._reload_pending:
+            return
+        self._reload_pending = True
+        QTimer.singleShot(120, self._do_reload)
+
+    def _do_reload(self):
+        self._reload_pending = False
         self.reload_all()
 
     def _ui(self):

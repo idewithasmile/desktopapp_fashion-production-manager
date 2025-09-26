@@ -43,12 +43,26 @@ class BOMWidget(QWidget):
         self.tbl.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tbl.itemChanged.connect(self._on_tbl_changed)
         lay.addWidget(self.tbl)
+        # context menu for quick add by code
+        self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl.customContextMenuRequested.connect(self._ctx)
 
         # tổng hợp
         lay.addWidget(QLabel("Tổng hợp nhu cầu NVL"))
         self.sum = QTableWidget(); self.sum.setColumnCount(4)
         self.sum.setHorizontalHeaderLabels(["Tên NVL","Đơn vị","Định mức x1","Nhu cầu (1000 sp)"])
         lay.addWidget(self.sum)
+
+    def _ctx(self, pos):
+        from PySide6.QtWidgets import QMenu, QInputDialog
+        m=QMenu(self)
+        act=m.addAction("Thêm dòng (nhập mã NVL)")
+        a=m.exec(self.tbl.viewport().mapToGlobal(pos))
+        if a==act:
+            code,ok=QInputDialog.getText(self,"Nhập mã NVL","Mã:")
+            if not ok or not code.strip(): return
+            r=self.tbl.rowCount(); self.tbl.insertRow(r)
+            self._set_row(r, code.strip(), "", "", "", 1.0, 0.0, False)
 
     # ===== data loaders
 
@@ -199,49 +213,45 @@ class BOMWidget(QWidget):
                 if not mat: continue
                 if mat in seen: raise ValueError(f"Trùng NVL '{mat}'")
                 seen.add(mat)
-                name = self.tbl.item(r, 1).text().strip()
-                unit = self.tbl.item(r, 3).text().strip()
-                per_unit = float(self.tbl.item(r, 4).text().strip() or "0")
-                wast_pct = float(self.tbl.item(r, 5).text().strip().rstrip('%') or "0")
-                is_main = self.tbl.item(r, 6).text().strip() == "✓"
-                if is_main: main_count += 1
-                if per_unit <= 0:
-                    raise ValueError(f"Định mức phải > 0 ở dòng {r+1}")
+                per = float(self.tbl.item(r, 4).text() or "0")
+                wast = float(self.tbl.item(r, 5).text() or "0")
+                main = (self.tbl.item(r, 6).text().strip() == "✓")
+                main_count += 1 if main else 0
                 lines.append({
                     "material_code": mat,
-                    "per_unit_qty": per_unit,
-                    "wastage_pct": wast_pct,
-                    "is_main_fabric": is_main
+                    "per_unit_qty": per,
+                    "wastage_pct": wast,
+                    "is_main_fabric": main,
                 })
+            if main_count != 1:
+                raise ValueError("Phải chọn đúng 1 dòng vải chính")
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi dữ liệu", str(e)); return
+            QMessageBox.critical(self, "Dữ liệu không hợp lệ", str(e)); return
 
-        if main_count > 1:
-            QMessageBox.critical(self, "Lỗi dữ liệu", "Chỉ đặt 1 'Vải chính'."); return
-        version_no = self._edit_version or (self.db.get_max_bom_version(code) + 1)
         try:
-            self.db.bom_upsert(code, version_no, f"Edited via app v{version_no}", lines)
-            QMessageBox.information(self, "OK", f"Đã lưu BOM v{version_no}.")
-            self._edit_mode = False
-            self._edit_version = None
+            self.db.bom_upsert(code, self._edit_version or 0, None, lines)
+            QMessageBox.information(self, "Thành công", "Đã lưu BOM")
             self._load_bom(code)
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi lưu", str(e))
-
-    # ===== summary + prefs
+            QMessageBox.critical(self, "Lỗi", str(e))
 
     def _update_summary(self):
-        n = self.tbl.rowCount(); self.sum.setRowCount(n)
-        for r in range(n):
-            name = (self.tbl.item(r,1).text() if self.tbl.item(r,1) else "")
-            unit = (self.tbl.item(r,3).text() if self.tbl.item(r,3) else "")
-            per_unit = float((self.tbl.item(r,4).text() if self.tbl.item(r,4) else "0") or "0")
-            wast = float(((self.tbl.item(r,5).text() if self.tbl.item(r,5) else "0").rstrip('%')) or "0")
-            total = 1000 * per_unit * (1 + wast/100.0)
-            self.sum.setItem(r,0,QTableWidgetItem(name))
-            self.sum.setItem(r,1,QTableWidgetItem(unit))
-            self.sum.setItem(r,2,QTableWidgetItem(f"{per_unit:.4f}"))
-            self.sum.setItem(r,3,QTableWidgetItem(f"{total:.2f}"))
+        rows = []
+        for r in range(self.tbl.rowCount()):
+            try:
+                code = self.tbl.item(r, 0).text().strip()
+                per = float(self.tbl.item(r, 4).text() or "0")
+                wast = float(self.tbl.item(r, 5).text() or "0")
+                if not code: continue
+                m = self.db.material_by_code(code)
+                if not m: continue
+                rows.append([m.get("material_name",""), m.get("unit",""), per, per * 1000 * (1 + wast/100.0)])
+            except Exception:
+                continue
+        self.sum.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            for j, c in enumerate(r):
+                self.sum.setItem(i, j, QTableWidgetItem(str(c)))
         self.sum.resizeColumnsToContents()
 
     def _on_prefs_changed(self, k, v):
@@ -252,9 +262,9 @@ class BOMWidget(QWidget):
         dens = PREFS.get("density")
         row_h = 68 if dens == "comfortable" else 52
         self.tbl.verticalHeader().setDefaultSectionSize(row_h)
-        self.sum.verticalHeader().setDefaultSectionSize(row_h)
         for r in range(self.tbl.rowCount()):
             self.tbl.setRowHeight(r, row_h)
+        self.sum.verticalHeader().setDefaultSectionSize(row_h)
         for r in range(self.sum.rowCount()):
             self.sum.setRowHeight(r, row_h)
 

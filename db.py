@@ -41,37 +41,49 @@ class DatabaseManager:
         rows = self.query("SELECT 1 FROM sys.objects WHERE type='P' AND name=?", [name])
         return bool(rows)
 
+    # ---- Products helpers
+    def product_exists(self, code: str) -> bool:
+        rows = self.query("SELECT 1 FROM dbo.products WHERE product_code=?", [code])
+        return bool(rows)
+
+    def product_code_used_by_other(self, code: str, product_id: int) -> bool:
+        rows = self.query("SELECT 1 FROM dbo.products WHERE product_code=? AND id<>?", [code, product_id])
+        return bool(rows)
+
+    def product_id_by_code(self, code: str) -> int | None:
+        rows = self.query("SELECT id FROM dbo.products WHERE product_code=?", [code])
+        return int(rows[0]["id"]) if rows else None
+
     def collection_create(self, code: str, name: str) -> None:
-        code = (code or "").strip()
+        code = (code or "").strip().upper()
         name = (name or "").strip()
         if not code or not name:
-            raise ValueError("Mã và Tên không được rỗng")
+            raise ValueError("Mã/Tên bộ sưu tập không được rỗng")
+        # uniqueness
+        if self.query("SELECT 1 FROM dbo.collections WHERE code=?", [code]):
+            raise RuntimeError("Mã bộ sưu tập đã tồn tại")
 
-        try:
-            if self._proc_exists("usp_collection_create"):
-                self.exec_proc("usp_collection_create", [code, name]);
-                notify("collections", "create", [], {"code": code});
-                return
-            if self._proc_exists("sp_collection_create"):
-                self.exec_proc("sp_collection_create", [code, name]);
-                notify("collections", "create", [], {"code": code});
-                return
-
-            # Fallback: INSERT trực tiếp
-            cols = [r["name"] for r in self.query(
-                "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.collections')")]
-            with self.connect() as cn:
-                cur = cn.cursor()
-                if "active" in cols:
-                    cur.execute("INSERT INTO dbo.collections(code,name,active) VALUES (?,?,1)", (code, name))
+        with self.connect() as cn:
+            cur = cn.cursor()
+            try:
+                if self._proc_exists("usp_collection_create"):
+                    cur.execute("EXEC usp_collection_create ?, ?", (code, name))
                 else:
-                    cur.execute("INSERT INTO dbo.collections(code,name) VALUES (?,?)", (code, name))
-            notify("collections", "create", [], {"code": code})
-        except pyodbc.IntegrityError as e:
-            msg = str(e)
-            if "2627" in msg or "2601" in msg or "UNIQUE" in msg.upper():
+                    cols = {r["name"] for r in self.query(
+                        "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.collections')"
+                    )}
+                    if "active" in cols:
+                        cur.execute("INSERT INTO dbo.collections(code,name,active) VALUES (?,?,1)", (code, name))
+                    else:
+                        cur.execute("INSERT INTO dbo.collections(code,name) VALUES (?,?)", (code, name))
+                cn.commit()
+            except pyodbc.IntegrityError:
                 raise RuntimeError("Mã bộ sưu tập đã tồn tại")
-            raise
+
+        rid_row = self.query("SELECT id FROM dbo.collections WHERE code=?", [code])
+        rid = int(rid_row[0]["id"]) if rid_row else None
+        notify("collections", "create", [rid] if rid is not None else [], {"code": code})
+        return rid
 
     def collection_rename(self, collection_id: int, new_name: str):
         self.execute("UPDATE dbo.collections SET name=? WHERE id=?", [new_name, collection_id])
@@ -175,35 +187,70 @@ class DatabaseManager:
         )
         return rows[0] if rows else None
 
-    def material_onhand(self):
-        sql = (
-            """
-            SELECT m.material_code, m.material_name, m.material_type, m.unit,
-                   w.name AS warehouse_name,
-                   COALESCE(inv.qty_on_hand, 0) AS qty_on_hand
-            FROM dbo.materials m
-            CROSS JOIN dbo.warehouses w
-            LEFT JOIN dbo.v_material_onhand inv ON inv.material_id = m.id AND inv.warehouse_id = w.id
-            WHERE COALESCE(inv.qty_on_hand, 0) <> 0
-            ORDER BY m.material_code, w.name
-            """
-        )
+    # --- Suppliers
+    def list_suppliers(self):
+        cols = {r["name"] for r in self.query(
+            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.suppliers')"
+        )}
+        sel = ["id", "supplier_code", "supplier_name"]
+        for opt in ("phone", "email", "address"):
+            sel.append(opt if opt in cols else f"NULL AS {opt}")
+        sql = f"SELECT {', '.join(sel)} FROM dbo.suppliers ORDER BY supplier_code"
         return self.query(sql)
 
-    def product_onhand(self):
-        sql = (
-            """
-            SELECT p.product_code, p.product_name, p.sku,
-                   w.name AS warehouse_name,
-                   COALESCE(inv.qty_on_hand, 0) AS qty_on_hand
-            FROM dbo.products p
-            CROSS JOIN dbo.warehouses w
-            LEFT JOIN dbo.v_product_onhand inv ON inv.product_id = p.id AND inv.warehouse_id = w.id
-            WHERE COALESCE(inv.qty_on_hand, 0) <> 0
-            ORDER BY p.product_code, w.name
-            """
+    def supplier_upsert(self, supplier_id: int | None, code: str, name: str, phone: str | None = None, email: str | None = None, address: str | None = None):
+        cols = {r["name"] for r in self.query(
+            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.suppliers')"
+        )}
+        if supplier_id:
+            sets, params = ["supplier_code=?", "supplier_name=?"], [code, name]
+            if "phone" in cols:   sets.append("phone=?");   params.append(phone)
+            if "email" in cols:   sets.append("email=?");   params.append(email)
+            if "address" in cols: sets.append("address=?"); params.append(address)
+            params.append(supplier_id)
+            self.execute(f"UPDATE dbo.suppliers SET {', '.join(sets)} WHERE id=", params)
+        else:
+            fields = ["supplier_code", "supplier_name"]; q = ["?", "?"]; params = [code, name]
+            if "phone" in cols:   fields.append("phone");   q.append("?"); params.append(phone)
+            if "email" in cols:   fields.append("email");   q.append("?"); params.append(email)
+            if "address" in cols: fields.append("address"); q.append("?"); params.append(address)
+            self.execute(f"INSERT INTO dbo.suppliers({', '.join(fields)}) VALUES ({', '.join(q)})", params)
+        notify("suppliers", "upsert", [], {"code": code})
+
+    def supplier_delete(self, supplier_id: int):
+        self.execute("DELETE FROM dbo.suppliers WHERE id=?", [supplier_id])
+        notify("suppliers", "delete", [supplier_id], {})
+
+    # --- Warehouses
+    def list_warehouses(self):
+        # bảng dbo.warehouses chỉ có: id, name, location
+        return self.query(
+            "SELECT id, name AS warehouse_name, name AS warehouse_code, location "
+            "FROM dbo.warehouses ORDER BY name"
         )
-        return self.query(sql)
+
+    # --- Inventory views
+    def material_onhand(self, warehouse_id: int | None = None):
+        sql = "SELECT * FROM dbo.v_material_onhand"
+        return self.query(sql if not warehouse_id else sql+" WHERE warehouse_id=", [warehouse_id] if warehouse_id else [])
+
+    def product_onhand(self, warehouse_id: int | None = None):
+        sql = "SELECT * FROM dbo.v_product_onhand"
+        return self.query(sql if not warehouse_id else sql+" WHERE warehouse_id=", [warehouse_id] if warehouse_id else [])
+
+    def material_moves(self, material_code: str | None = None, warehouse_id: int | None = None):
+        where, p = [], []
+        if material_code: where.append("material_code=?"); p.append(material_code)
+        if warehouse_id: where.append("warehouse_id=?");   p.append(warehouse_id)
+        sql = "SELECT TOP 500 * FROM dbo.material_moves " + ("WHERE " + " AND ".join(where) if where else "") + " ORDER BY moved_at DESC"
+        return self.query(sql, p)
+
+    def product_moves(self, product_code: str | None = None, warehouse_id: int | None = None):
+        where, p = [], []
+        if product_code: where.append("product_code=?"); p.append(product_code)
+        if warehouse_id: where.append("warehouse_id=?"); p.append(warehouse_id)
+        sql = "SELECT TOP 500 * FROM dbo.product_moves " + ("WHERE " + " AND ".join(where) if where else "") + " ORDER BY moved_at DESC"
+        return self.query(sql, p)
 
     def list_products_basic(self):
         return self.query("SELECT id, product_code, product_name FROM dbo.products ORDER BY product_code")
