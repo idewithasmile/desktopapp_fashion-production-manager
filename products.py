@@ -1,14 +1,15 @@
 from typing import Optional
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QDate, QTimer
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
-    QDoubleSpinBox, QInputDialog, QMenu, QHeaderView
+    QDoubleSpinBox, QInputDialog, QMenu, QHeaderView, QTabWidget, QTextEdit, QDateEdit, QStackedLayout,
+    QListWidget, QListWidgetItem, QSpinBox
 )
-from PySide6.QtGui import QAction, QPixmap
+from PySide6.QtGui import QAction, QPixmap, QIcon
 from db import DatabaseManager
 from models import ProductInfo
-from common import STATUSES, PREFS, BUS
+from common import STATUSES, PREFS, BUS, STATUS_COLORS, scale_into_box
 from mimetypes import guess_type
 
 class NewCollectionDialog(QDialog):
@@ -315,12 +316,12 @@ class ProductListWidget(QWidget):
         if i < 0:
             return None
         code = self.tbl.item(i,1).text()
-        row = self.db.query("SELECT id FROM dbo.products WHERE product_code=", [code])
+        row = self.db.query("SELECT id FROM dbo.products WHERE product_code=?", [code])
         return int(row[0]['id']) if row else None
 
     def _act_new(self):
         dlg = ProductDialog(self.db)
-        if dlg.exec_() == QDialog.Accepted:
+        if dlg.exec() == QDialog.Accepted:
             self._load()
 
     def _act_edit_inline(self, row: int):
@@ -329,7 +330,7 @@ class ProductListWidget(QWidget):
             QMessageBox.information(self, "Chú ý", "Chọn 1 dòng để sửa")
             return
         dlg = ProductDialog(self.db, pid)
-        if dlg.exec_() == QDialog.Accepted:
+        if dlg.exec() == QDialog.Accepted:
             self._load()
 
     def _act_delete(self, pid: int):
@@ -360,9 +361,9 @@ class ProductListWidget(QWidget):
         if self._reentrant:
             return
         row = item.row()
-        pid = int(self.tbl.item(row, 0).data(Qt.UserRole))  # cột 0 lưu id trong UserRole
+        pid = int(self.tbl.item(row, 1).data(Qt.UserRole))  # ID lưu ở cột “Mã”
         col = item.column()
-        field_map = {1: "product_name", 2: "sku", 3: "status", 4: "priority"}  # chỉnh theo bảng của bạn
+        field_map = {2: "product_name", 3: "sku"}  # khớp tiêu đề cột hiện có, tránh sửa code/status tại bảng
         if col not in field_map:
             return
         field = field_map[col]
@@ -389,4 +390,347 @@ class ProductListWidget(QWidget):
         act_edit.triggered.connect(lambda: self._act_edit_inline(row))
         act_del.triggered.connect(lambda: self._act_delete(self._row_id(row)))
         m.addAction(act_edit); m.addAction(act_del)
-        m.exec_(self.tbl.viewport().mapToGlobal(pos))
+        m.exec(self.tbl.viewport().mapToGlobal(pos))
+
+
+class ProductsManagementWidget(QWidget):
+    def __init__(self, db: DatabaseManager):
+        super().__init__()
+        self.db = db
+        self._ui()
+        self.reload_filters()
+        self.search()
+        self.stack.currentChanged.connect(lambda _: self.reflow())
+
+    def _ui(self):
+        root = QVBoxLayout(self)
+        # Filters
+        f = QHBoxLayout()
+        self.txt_kw = QLineEdit(); self.txt_kw.setPlaceholderText("Tìm mã / tên / SKU")
+        self.cmb_status = QComboBox(); self.cmb_status.addItem("Tất cả", "")
+        self.cmb_coll = QComboBox(); self.cmb_coll.addItem("Collection: Tất cả", "")
+        self.cmb_sprint = QComboBox(); self.cmb_sprint.addItem("Sprint: Tất cả", "")
+        self.sp_min = QSpinBox(); self.sp_min.setRange(0,100); self.sp_min.setPrefix("Tiến độ ≥ "); self.sp_min.setValue(0)
+        self.sp_max = QSpinBox(); self.sp_max.setRange(0,100); self.sp_max.setPrefix(" ≤ "); self.sp_max.setValue(100)
+        self.dt_from = QDateEdit(calendarPopup=True); self.dt_from.setDisplayFormat("yyyy-MM-dd")
+        self.dt_to = QDateEdit(calendarPopup=True); self.dt_to.setDisplayFormat("yyyy-MM-dd")
+        self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
+        self.btn_search = QPushButton("Lọc"); self.btn_reset = QPushButton("Xóa lọc")
+        self.btn_export_xlsx = QPushButton("Export Excel"); self.btn_export_pdf = QPushButton("Export PDF")
+        self.btn_import_xlsx = QPushButton("Import Excel"); self.btn_view_toggle = QPushButton("Grid/List")
+        for w in [self.txt_kw, self.cmb_status, self.cmb_coll, self.cmb_sprint,
+                  self.sp_min, self.sp_max, self.dt_from, self.dt_to,
+                  self.btn_search, self.btn_reset, self.btn_view_toggle,
+                  self.btn_export_xlsx, self.btn_export_pdf, self.btn_import_xlsx]:
+            f.addWidget(w)
+        root.addLayout(f)
+        # Views
+        self.stack = QStackedLayout()
+        # Table
+        self.tbl = QTableWidget(0, 11)
+        self.tbl.setHorizontalHeaderLabels(["", "Mã", "Tên sản phẩm", "SKU", "Trạng thái", "%", "Collection", "Sprint", "Tạo", "Cập nhật", "Actions"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setIconSize(QSize(40,40))
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        # Grid
+        self.grid = QListWidget(); self.grid.setViewMode(QListWidget.IconMode); self.grid.setIconSize(QSize(160,160))
+        self.grid.setResizeMode(QListWidget.Adjust); self.grid.setMovement(QListWidget.Static); self.grid.setSpacing(12)
+        self.stack.addWidget(self.tbl); self.stack.addWidget(self.grid)
+        root.addLayout(self.stack)
+        # events
+        self.btn_search.clicked.connect(self.search)
+        self.btn_reset.clicked.connect(self.reset_filters)
+        self.btn_export_xlsx.clicked.connect(self.export_excel)
+        self.btn_export_pdf.clicked.connect(self.export_pdf)
+        self.btn_import_xlsx.clicked.connect(self.import_excel)
+        self.btn_view_toggle.clicked.connect(self.toggle_view)
+
+    def reload_filters(self):
+        self.cmb_status.blockSignals(True)
+        self.cmb_status.clear(); self.cmb_status.addItem("Tất cả","")
+        for r in self.db.list_status():
+            self.cmb_status.addItem(r["name"], r["code"])
+        self.cmb_status.blockSignals(False)
+        self.cmb_coll.blockSignals(True)
+        self.cmb_coll.clear(); self.cmb_coll.addItem("Collection: Tất cả","")
+        for r in self.db.list_collections():
+            self.cmb_coll.addItem(f"{r['name']} ({r['code']})", r["id"])
+        self.cmb_coll.blockSignals(False)
+        self.cmb_sprint.blockSignals(True)
+        self.cmb_sprint.clear(); self.cmb_sprint.addItem("Sprint: Tất cả","")
+        for r in self.db.list_sprints():
+            self.cmb_sprint.addItem(f"{r['name']} ({r['code']})", r["id"])
+        self.cmb_sprint.blockSignals(False)
+
+    def filters(self):
+        kw = self.txt_kw.text().strip() or None
+        st = self.cmb_status.currentData() or None
+        coll = self.cmb_coll.currentData() or None
+        spr = self.cmb_sprint.currentData() or None
+        f = self.dt_from.date().toString("yyyy-MM-dd")
+        t = self.dt_to.date().toString("yyyy-MM-dd")
+        return dict(kw=kw, status=st, coll_id=coll, sprint_id=spr,
+                    prog_min=self.sp_min.value(), prog_max=self.sp_max.value(),
+                    created_from=f, created_to=t)
+
+    def search(self):
+        flt = self.filters()
+        rows = self.db.search_products(**flt)
+        self._fill_table(rows)
+        self._fill_grid(rows)
+
+    def reset_filters(self):
+        self.txt_kw.clear(); self.cmb_status.setCurrentIndex(0)
+        self.cmb_coll.setCurrentIndex(0); self.cmb_sprint.setCurrentIndex(0)
+        self.sp_min.setValue(0); self.sp_max.setValue(100)
+        self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
+        self.search()
+
+    def _fill_table(self, rows):
+        self.tbl.setRowCount(0)
+        for r in rows:
+            row = self.tbl.rowCount(); self.tbl.insertRow(row)
+            it_thumb = QTableWidgetItem()
+            # Prefer bytes from view
+            thumb_row = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=?", [int(r["id"])])
+            pm = QPixmap()
+            if thumb_row and thumb_row[0].get("thumb"):
+                pm.loadFromData(thumb_row[0]["thumb"])
+            else:
+                # Fallback to any path/url if available
+                img_path = r.get("thumb") or self.db.product_primary_image(int(r["id"]))
+                pm = scale_into_box(QPixmap(img_path or ""), QSize(40,40))
+            it_thumb.setIcon(QIcon(scale_into_box(pm, QSize(40,40))))
+            self.tbl.setItem(row, 0, it_thumb)
+            it_code = QTableWidgetItem(str(r["product_code"])); it_code.setData(Qt.UserRole, int(r["id"]))
+            self.tbl.setItem(row, 1, it_code)
+            self.tbl.setItem(row, 2, QTableWidgetItem(r.get("product_name") or ""))
+            self.tbl.setItem(row, 3, QTableWidgetItem(r.get("sku") or ""))
+            st = r.get("status") or ""
+            it_st = QTableWidgetItem(st)
+            from PySide6.QtGui import QColor
+            it_st.setBackground(QColor(STATUS_COLORS.get(st, "#cccccc")))
+            self.tbl.setItem(row, 4, it_st)
+            self.tbl.setItem(row, 5, QTableWidgetItem(str(int(r.get("progress") or 0))))
+            self.tbl.setItem(row, 6, QTableWidgetItem(r.get("collection_name") or ""))
+            self.tbl.setItem(row, 7, QTableWidgetItem(r.get("sprint_name") or ""))
+            self.tbl.setItem(row, 8, QTableWidgetItem(str(r.get("created_at"))[:19] if r.get("created_at") else ""))
+            self.tbl.setItem(row, 9, QTableWidgetItem(str(r.get("updated_at"))[:19] if r.get("updated_at") else ""))
+            btn = QPushButton("⋯"); btn.setProperty("pid", int(r["id"]))
+            btn.clicked.connect(self._row_menu)
+            self.tbl.setCellWidget(row, 10, btn)
+        self.tbl.resizeColumnsToContents(); self.tbl.setColumnWidth(0, 48); self.tbl.setColumnWidth(10, 80)
+        QTimer.singleShot(0, self.reflow)
+
+    def _fill_grid(self, rows):
+        self.grid.clear()
+        for r in rows:
+            item = QListWidgetItem()
+            # Prefer bytes from view
+            thumb_row = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=?", [int(r["id"])])
+            pm = QPixmap()
+            if thumb_row and thumb_row[0].get("thumb"):
+                pm.loadFromData(thumb_row[0]["thumb"])
+            else:
+                img_path = r.get("thumb") or self.db.product_primary_image(int(r["id"]))
+                pm = scale_into_box(QPixmap(img_path or ""), QSize(160,160))
+            item.setIcon(QIcon(scale_into_box(pm, QSize(160,160))))
+            item.setText(f"{r['product_code']}\n{r.get('product_name','')}")
+            item.setToolTip(f"SKU: {r.get('sku','')} | {r.get('status','')}")
+            item.setData(Qt.UserRole, int(r["id"]))
+            self.grid.addItem(item)
+        QTimer.singleShot(0, self.reflow)
+
+    def toggle_view(self):
+        self.stack.setCurrentIndex(1 - self.stack.currentIndex())
+        QTimer.singleShot(0, self.reflow)
+
+    def _row_menu(self):
+        btn = self.sender(); pid = btn.property("pid")
+        m = QMenu(self)
+        a_edit = m.addAction("Sửa"); a_del = m.addAction("Xóa"); a_view = m.addAction("Xem chi tiết")
+        act = m.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+        if act == a_edit: self._edit_product(int(pid))
+        elif act == a_del: self._delete_product(int(pid))
+        elif act == a_view: self._view_product(int(pid))
+
+    def _edit_product(self, pid: int):
+        dlg = ProductFormDialog(self.db, pid=pid, parent=self)
+        if dlg.exec() == dlg.Accepted:
+            self.search()
+
+    def _delete_product(self, pid: int):
+        if QMessageBox.question(self, "Xóa", "Xóa sản phẩm này?") == QMessageBox.Yes:
+            self.db.delete_product_by_id(pid); self.search()
+
+    def _view_product(self, pid: int):
+        ProductFormDialog(self.db, pid=pid, read_only=True, parent=self).exec()
+
+    def export_excel(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            QMessageBox.warning(self, "", "Cần pandas"); return
+        path, _ = QFileDialog.getSaveFileName(self, "Lưu Excel", "", "Excel (*.xlsx)")
+        if not path: return
+        rows=[]
+        for r in range(self.tbl.rowCount()):
+            rows.append({
+                "product_code": self.tbl.item(r,1).text(),
+                "product_name": self.tbl.item(r,2).text(),
+                "sku": self.tbl.item(r,3).text(),
+                "status": self.tbl.item(r,4).text(),
+                "progress": self.tbl.item(r,5).text(),
+                "collection": self.tbl.item(r,6).text(),
+                "sprint": self.tbl.item(r,7).text(),
+                "created_at": self.tbl.item(r,8).text(),
+                "updated_at": self.tbl.item(r,9).text(),
+            })
+        import pandas as pd
+        pd.DataFrame(rows).to_excel(path, index=False)
+
+    def export_pdf(self):
+        from PySide6.QtPrintSupport import QPrinter
+        from PySide6.QtGui import QPageLayout, QPageSize
+        path, _ = QFileDialog.getSaveFileName(self, "Lưu PDF", "", "PDF (*.pdf)")
+        if not path: return
+        pr = QPrinter(QPrinter.HighResolution); pr.setOutputFormat(QPrinter.PdfFormat); pr.setOutputFileName(path)
+        pr.setPageOrientation(QPageLayout.Landscape); pr.setPageSize(QPageSize(QPageSize.A4))
+        self.tbl.render(pr)
+
+    def import_excel(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            QMessageBox.warning(self, "", "Cần pandas"); return
+        path, _ = QFileDialog.getOpenFileName(self, "Chọn Excel", "", "Excel (*.xlsx *.xls)")
+        if not path: return
+        df = pd.read_excel(path)
+        need = {"product_code","product_name","sku"}
+        cols_lower = set(map(str.lower, df.columns))
+        if not need.issubset(cols_lower):
+            QMessageBox.warning(self, "", "Thiếu cột: product_code, product_name, sku"); return
+        for _, r in df.iterrows():
+            self.db.upsert_product(
+                str(r.get("product_code","")).strip(),
+                str(r.get("product_name","")).strip(),
+                str(r.get("sku","")).strip(),
+                str(r.get("status") or "") or None,
+                None, None,
+                int(r.get("progress")) if str(r.get("progress")) != "nan" else None
+            )
+        self.search()
+
+    def reflow(self):
+        # Table
+        self.tbl.setIconSize(QSize(40, 40))
+        row_h = 44
+        self.tbl.verticalHeader().setDefaultSectionSize(row_h)
+        for r in range(self.tbl.rowCount()):
+            self.tbl.setRowHeight(r, row_h)
+        # Grid
+        self.grid.setIconSize(QSize(160, 160))
+        self.grid.setGridSize(QSize(180, 210))
+        self.grid.doItemsLayout()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.reflow)
+
+
+class ProductFormDialog(QDialog):
+    def __init__(self, db: DatabaseManager, pid: int | None = None, read_only: bool = False, parent=None):
+        super().__init__(parent); self.db=db; self.pid=pid; self.ro=read_only
+        self.setWindowTitle("Sản phẩm"); self.resize(900, 640)
+        self._ui(); self._load()
+
+    def _ui(self):
+        lay = QVBoxLayout(self)
+        self.tabs = QTabWidget(); lay.addWidget(self.tabs)
+        # Tab 1
+        w1 = QWidget(); f1 = QFormLayout(w1)
+        self.ed_code = QLineEdit(); self.ed_name=QLineEdit(); self.ed_sku=QLineEdit()
+        self.cmb_status = QComboBox(); [self.cmb_status.addItem(x["name"], x["code"]) for x in self.db.list_status()]
+        self.cmb_coll = QComboBox(); self.cmb_coll.addItem("—", None); [self.cmb_coll.addItem(r["name"], r["id"]) for r in self.db.list_collections()]
+        self.cmb_sprint = QComboBox(); self.cmb_sprint.addItem("—", None); [self.cmb_sprint.addItem(r["name"], r["id"]) for r in self.db.list_sprints()]
+        f1.addRow("Mã", self.ed_code); f1.addRow("Tên", self.ed_name); f1.addRow("SKU", self.ed_sku)
+        f1.addRow("Trạng thái", self.cmb_status); f1.addRow("Collection", self.cmb_coll); f1.addRow("Sprint", self.cmb_sprint)
+        self.tabs.addTab(w1, "Cơ bản")
+        # Tab 2: Hình ảnh
+        w2 = QWidget(); v2 = QVBoxLayout(w2)
+        self.lst_img = QListWidget(); self.lst_img.setViewMode(QListWidget.IconMode); self.lst_img.setIconSize(QSize(160,160))
+        hb = QHBoxLayout(); self.btn_add_img=QPushButton("Thêm ảnh"); self.btn_del_img=QPushButton("Xóa"); self.btn_primary=QPushButton("Đặt ảnh chính")
+        hb.addWidget(self.btn_add_img); hb.addWidget(self.btn_del_img); hb.addWidget(self.btn_primary)
+        v2.addWidget(self.lst_img); v2.addLayout(hb)
+        self.btn_add_img.clicked.connect(self._add_img); self.btn_del_img.clicked.connect(self._del_img); self.btn_primary.clicked.connect(self._primary_img)
+        self.tabs.addTab(w2, "Hình ảnh")
+        # Tab 3: BOM
+        try:
+            from bom import BOMWidget
+            self.bom = BOMWidget(self.db, parent=self)
+        except Exception:
+            self.bom = QLabel("BOMWidget chưa khả dụng")
+        self.tabs.addTab(self.bom, "BOM")
+        # Tab 4: Lịch sử
+        self.audit = QTextEdit(); self.audit.setReadOnly(True)
+        self.tabs.addTab(self.audit, "Lịch sử")
+        # buttons
+        hb2 = QHBoxLayout(); self.btn_save = QPushButton("Lưu"); self.btn_close=QPushButton("Đóng")
+        if self.ro: self.btn_save.setDisabled(True)
+        hb2.addStretch(1); hb2.addWidget(self.btn_save); hb2.addWidget(self.btn_close)
+        lay.addLayout(hb2)
+        self.btn_close.clicked.connect(self.reject); self.btn_save.clicked.connect(self._save)
+
+    def _load(self):
+        if not self.pid: return
+        r = self.db.query("SELECT * FROM dbo.products WHERE id=?", [int(self.pid)])[0]
+        self.ed_code.setText(r.get("product_code") or ""); self.ed_name.setText(r.get("product_name") or ""); self.ed_sku.setText(r.get("sku") or "")
+        ix = self.cmb_status.findData(r.get("status")); self.cmb_status.setCurrentIndex(max(0, ix))
+        self._set_combo_by_value(self.cmb_coll, r.get("collection_id"))
+        self._set_combo_by_value(self.cmb_sprint, r.get("sprint_id"))
+        imgs = self.db.query("SELECT id,image_url,is_primary FROM dbo.product_images WHERE product_id=? ORDER BY is_primary DESC, id DESC", [int(self.pid)])
+        self.lst_img.clear()
+        for im in imgs:
+            it = QListWidgetItem(QIcon(scale_into_box(QPixmap(im.get("image_url") or ""), QSize(160,160))), im.get("image_url") or "")
+            it.setData(Qt.UserRole, int(im["id"]))
+            if im.get("is_primary"): it.setText(f"★ {it.text()}")
+            self.lst_img.addItem(it)
+        try:
+            aud = self.db.query("SELECT TOP 200 action, at, details FROM dbo.audit_log WHERE entity='products' AND entity_id=? ORDER BY at DESC", [int(self.pid)])
+            self.audit.setPlainText("\n".join([f"{a['at']}: {a['action']} {a['details']}" for a in aud]))
+        except Exception:
+            self.audit.setPlainText("")
+
+    def _set_combo_by_value(self, cmb: QComboBox, val):
+        for i in range(cmb.count()):
+            if cmb.itemData(i)==val:
+                cmb.setCurrentIndex(i); return
+
+    def _save(self):
+        code = self.ed_code.text().strip(); name=self.ed_name.text().strip(); sku=self.ed_sku.text().strip()
+        st = self.cmb_status.currentData(); coll=self.cmb_coll.currentData(); spr=self.cmb_sprint.currentData()
+        self.db.upsert_product(code, name, sku, st, coll, spr, None)  # progress None
+        if not self.pid:
+            self.pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])[0]["id"]
+        self.accept()
+
+    def _add_img(self):
+        if not self.pid:
+            QMessageBox.warning(self,"","Lưu sản phẩm trước khi thêm ảnh"); return
+        paths, _ = QFileDialog.getOpenFileNames(self, "Chọn ảnh", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        for p in paths:
+            self.db.add_product_image(int(self.pid), p, 0)
+        self._load()
+
+    def _del_img(self):
+        it = self.lst_img.currentItem()
+        if not it: return
+        self.db.delete_product_image(int(it.data(Qt.UserRole))); self._load()
+
+    def _primary_img(self):
+        it = self.lst_img.currentItem()
+        if not it or not self.pid: return
+        img_id = int(it.data(Qt.UserRole))
+        self.db.execute("UPDATE dbo.product_images SET is_primary=CASE WHEN id=? THEN 1 ELSE 0 END WHERE product_id=?", [img_id, int(self.pid)])
+        self._load()

@@ -1,6 +1,6 @@
 from typing import Any
-from PySide6.QtGui import QPalette, QColor
-from PySide6.QtCore import QObject, Signal, QSettings
+from PySide6.QtGui import QPalette, QColor, QPixmap
+from PySide6.QtCore import QObject, Signal, QSettings, QSize, Qt
 
 # 10 trạng thái theo quy trình đã chuẩn hoá trong DB
 STATUSES = [
@@ -28,6 +28,19 @@ STATUS_BG = {
     "ON_SALE": "#e8f5e8",
     "DISCONTINUED": "#efebe9",
 }
+
+# Badge màu trạng thái (đầy đủ, dùng cho bảng)
+STATUS_COLORS = {
+    "REJECTED":"#e74c3c","IDEATION":"#7f8c8d","APPROVED":"#2ecc71",
+    "PATTERN_MAKING":"#f5b27d","SAMPLE_SEWING":"#e67e22",
+    "COUNTER_SAMPLE":"#f1c40f","WAITING_PRODUCTION":"#a3d5ff",
+    "MANUFACTURING":"#3498db","ON_SALE":"#1e8449","DISCONTINUED":"#4b4b4b"
+}
+
+def scale_into_box(pix: QPixmap, box: QSize) -> QPixmap:
+    if pix.isNull():
+        return pix
+    return pix.scaled(box, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
 def to_bytes(v: Any) -> bytes | None:
     if v is None:

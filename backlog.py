@@ -189,7 +189,7 @@ class CollectionSection(QWidget):
         if dlg.exec() == dlg.Accepted:
             # assign new product into this collection if exists
             code = dlg.ed_code.text().strip()
-            pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=", [code])
+            pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
             if pid:
                 try:
                     self.db.exec_proc("usp_assign_products_to_collection", [int(self.coll["id"]), json.dumps([int(pid[0]['id'])])])
@@ -211,7 +211,7 @@ class CollectionSection(QWidget):
 
     def _delete_collection(self):
         try:
-            n = self.db.query("SELECT COUNT(1) AS n FROM dbo.products WHERE collection_id=", [int(self.coll["id"])])[0]["n"]
+            n = self.db.query("SELECT COUNT(1) AS n FROM dbo.products WHERE collection_id=?", [int(self.coll["id"])])[0]["n"]
             if int(n) > 0:
                 QMessageBox.information(self, "Thông báo", "Bộ sưu tập không rỗng."); return
             self.db.exec_proc("usp_collection_delete", [int(self.coll["id"])])
@@ -339,7 +339,7 @@ class BacklogBoard(QWidget):
         try:
             # create collection
             self.db.exec_proc("usp_collection_create", [code.strip(), name.strip()])
-            coll = self.db.query("SELECT TOP 1 id FROM dbo.collections WHERE code=", [code.strip()])
+            coll = self.db.query("SELECT TOP 1 id FROM dbo.collections WHERE code= ?", [code.strip()])
             if not coll:
                 QMessageBox.critical(self, "Lỗi", "Không tìm thấy bộ sưu tập vừa tạo."); return
             self.db.exec_proc("usp_assign_products_to_collection", [int(coll[0]["id"]), json.dumps(ids)])

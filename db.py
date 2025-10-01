@@ -133,29 +133,41 @@ class DatabaseManager:
         """
         return self.query(sql, params)
 
-    def search_products(self, term: str) -> list[dict]:
-        like = f"%{term}%" if term else "%"
+    def search_products(self, kw: str | None = None, status: str | None = None, coll_id: int | None = None,
+                        sprint_id: int | None = None, prog_min: int = 0, prog_max: int = 100,
+                        created_from: str | None = None, created_to: str | None = None, limit: int = 1000) -> list[dict]:
         sql = (
             """
-            SELECT 
+            SELECT TOP (?)
                 p.id, p.product_code, p.product_name, p.sku, p.status,
-                c.code AS collection_code,
-                mf.material_name AS main_fabric,
-                mf.fabric_supplier_name,
-                wo.planned_qty,
-                f.factory_name,
-                v.progress_pct
+                COALESCE(v.progress_pct, 0) AS progress,
+                p.collection_id, c.name AS collection_name,
+                p.sprint_id, sp.name AS sprint_name,
+                p.created_at, p.updated_at
             FROM dbo.products p
             LEFT JOIN dbo.collections c ON c.id = p.collection_id
-            LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id
-            LEFT JOIN dbo.work_orders wo ON wo.product_id = p.id
-            LEFT JOIN dbo.factories f ON f.id = wo.factory_id
+            LEFT JOIN dbo.sprints sp ON sp.id = p.sprint_id
             LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id
-            WHERE p.product_code LIKE ? OR p.product_name LIKE ?
-            ORDER BY p.product_code
+            WHERE 1=1
             """
         )
-        return self.query(sql, [like, like])
+        args: list[Any] = [int(limit)]
+        if kw:
+            sql += " AND (p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)"
+            like = f"%{kw}%"; args += [like, like, like]
+        if status:
+            sql += " AND p.status=?"; args.append(status)
+        if coll_id:
+            sql += " AND p.collection_id=?"; args.append(int(coll_id))
+        if sprint_id:
+            sql += " AND p.sprint_id=?"; args.append(int(sprint_id))
+        sql += " AND COALESCE(v.progress_pct,0) BETWEEN ? AND ?"; args += [int(prog_min), int(prog_max)]
+        if created_from:
+            sql += " AND CONVERT(date,p.created_at)>=CONVERT(date,?)"; args.append(created_from)
+        if created_to:
+            sql += " AND CONVERT(date,p.created_at)<=CONVERT(date,?)"; args.append(created_to)
+        sql += " ORDER BY p.updated_at DESC"
+        return self.query(sql, args)
 
     def product_bom(self, product_code: str) -> List[Dict[str, Any]]:
         sql = """
@@ -208,7 +220,7 @@ class DatabaseManager:
             if "email" in cols:   sets.append("email=?");   params.append(email)
             if "address" in cols: sets.append("address=?"); params.append(address)
             params.append(supplier_id)
-            self.execute(f"UPDATE dbo.suppliers SET {', '.join(sets)} WHERE id=", params)
+            self.execute(f"UPDATE dbo.suppliers SET {', '.join(sets)} WHERE id=?", params)
         else:
             fields = ["supplier_code", "supplier_name"]; q = ["?", "?"]; params = [code, name]
             if "phone" in cols:   fields.append("phone");   q.append("?"); params.append(phone)
@@ -232,11 +244,11 @@ class DatabaseManager:
     # --- Inventory views
     def material_onhand(self, warehouse_id: int | None = None):
         sql = "SELECT * FROM dbo.v_material_onhand"
-        return self.query(sql if not warehouse_id else sql+" WHERE warehouse_id=", [warehouse_id] if warehouse_id else [])
+        return self.query(sql if warehouse_id is None else sql+" WHERE warehouse_id=?", [warehouse_id] if warehouse_id is not None else [])
 
     def product_onhand(self, warehouse_id: int | None = None):
         sql = "SELECT * FROM dbo.v_product_onhand"
-        return self.query(sql if not warehouse_id else sql+" WHERE warehouse_id=", [warehouse_id] if warehouse_id else [])
+        return self.query(sql if warehouse_id is None else sql+" WHERE warehouse_id=?", [warehouse_id] if warehouse_id is not None else [])
 
     def material_moves(self, material_code: str | None = None, warehouse_id: int | None = None):
         where, p = [], []
@@ -274,10 +286,15 @@ class DatabaseManager:
         import json
         self.exec_proc("sp_bom_upsert", [product_code, version_no, note, json.dumps(lines, ensure_ascii=False)])
 
-    def upsert_product(self, code: str, name: str, sku: str | None, status: str) -> None:
-        """Tạo/cập nhật sản phẩm. Mặc định proc đặt status IDEATION khi tạo mới."""
-        self.exec_proc("sp_upsert_product", [code, name, sku, status])
-        pid_row = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
+    def upsert_product(self, code: str, name: str, sku: str | None, status: str,
+                       collection_id: int | None = None, sprint_id: int | None = None, progress: int | None = None) -> None:
+        """Tạo/cập nhật sản phẩm (mở rộng hỗ trợ collection/sprint/progress nếu proc nhận)."""
+        try:
+            self.exec_proc("sp_upsert_product", [code, name, sku, status, collection_id, sprint_id, progress])
+        except Exception:
+            # fallback proc 4 tham số
+            self.exec_proc("sp_upsert_product", [code, name, sku, status])
+        pid_row = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code= ?", [code])
         if pid_row:
             notify_product_change("products", "upsert", [int(pid_row[0]["id"])], {"code": code})
 
@@ -285,6 +302,17 @@ class DatabaseManager:
         """Đổi trạng thái khi kéo-thả trên Kanban."""
         self.execute("UPDATE dbo.products SET status=? WHERE id=?", [new_status, product_id])
         notify_product_change("status_changed", [product_id], {"status": new_status})
+
+    def update_product_field(self, product_id: int, field: str, value):
+        allowed = {'product_name', 'sku'}
+        if field not in allowed:
+            raise ValueError('Field không được phép')
+        self.execute(f"UPDATE dbo.products SET {field}=? WHERE id=?", [value, product_id])
+        notify('products', 'update', [product_id], {field: value})
+
+    def delete_product_by_id(self, product_id: int):
+        self.execute('DELETE FROM dbo.products WHERE id=?', [product_id])
+        notify('products', 'delete', [product_id], {})
 
     def insert_primary_image(self, product_id: int, image_bytes: bytes | None, mime: str | None = None, thumb_bytes: bytes | None = None) -> None:
         if not image_bytes:
@@ -356,3 +384,42 @@ class DatabaseManager:
                 )
             cn.commit()
         notify("products", "collection_reordered", ordered_product_ids, {"collection_id": collection_id})
+
+    # ===== New helpers for product management =====
+    def list_status(self):
+        return [{"code": k, "name": k} for k in [
+            "REJECTED","IDEATION","APPROVED","PATTERN_MAKING","SAMPLE_SEWING",
+            "COUNTER_SAMPLE","WAITING_PRODUCTION","MANUFACTURING","ON_SALE","DISCONTINUED"
+        ]]
+
+    def list_collections(self):
+        return self.query("SELECT id, code, name FROM dbo.collections ORDER BY name")
+
+    def list_sprints(self):
+        try:
+            return self.query("SELECT id, code, name FROM dbo.sprints ORDER BY created_at DESC")
+        except Exception:
+            return []
+
+    def add_product_image(self, product_id: int, path: str, is_primary: int = 0):
+        return self.execute(
+            "INSERT INTO dbo.product_images(product_id,image_url,is_primary) VALUES(?,?,?)",
+            [int(product_id), path, int(is_primary)]
+        )
+
+    def delete_product_image(self, image_id: int):
+        return self.execute("DELETE FROM dbo.product_images WHERE id=?", [int(image_id)])
+
+    def product_primary_image(self, product_id: int):
+        candidates = ["image_url", "url", "image_path", "file_path", "path"]
+        for col in candidates:
+            try:
+                rows = self.query(
+                    f"SELECT TOP 1 {col} AS v FROM dbo.product_images WHERE product_id=? ORDER BY is_primary DESC, id DESC",
+                    [int(product_id)]
+                )
+                if rows and rows[0].get("v"):
+                    return rows[0]["v"]
+            except Exception:
+                continue
+        return None

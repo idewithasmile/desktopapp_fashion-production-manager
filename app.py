@@ -6,7 +6,7 @@ from common import PREFS, apply_theme, BUS
 from settings import build_connection_string, get_theme
 from db import DatabaseManager
 from kanban import KanbanBoard
-from products import ProductListWidget
+from products import ProductListWidget, ProductsManagementWidget
 from bom import BOMWidget
 from inventory import InventoryWidget
 from backlog import CollectionBacklogWidget
@@ -14,12 +14,15 @@ from backlog import CollectionBacklogWidget
 ORG = "UngDungDesktop"; APP = "FashionApp"
 
 class MainWindow(QMainWindow):
+    from PySide6.QtCore import Signal, QEvent
+    windowRescaled = Signal()
     def __init__(self):
         super().__init__()
         self.db = None
         self._ui(); self._connect_db(); self._tabs(); self._add_settings_menu();
         PREFS.changed.connect(self._on_pref_changed)
         BUS.data_changed.connect(self._on_data_changed)
+        self.windowRescaled.connect(self._on_window_rescaled)
 
     def _ui(self):
         self.setWindowTitle("NAI n' MUSE Fashion Management System")
@@ -48,6 +51,26 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self)
         dlg.exec()
 
+    def changeEvent(self, e):
+        from PySide6.QtCore import QEvent
+        if e.type() == QEvent.WindowStateChange:
+            QTimer.singleShot(0, self.windowRescaled.emit)
+        super().changeEvent(e)
+
+    def resizeEvent(self, e):
+        self.windowRescaled.emit()
+        super().resizeEvent(e)
+
+    def _on_window_rescaled(self):
+        # gọi reflow() trên các tab nếu có
+        for name in dir(self):
+            if not name.startswith("tab_"): continue
+            w = getattr(self, name)
+            if hasattr(w, "reflow"):
+                try:
+                    w.reflow()
+                except Exception:
+                    pass
 
     def _pick_collection(self, title="Chọn bộ sưu tập"):
         cols = self.db.get_collections()
@@ -114,7 +137,7 @@ class MainWindow(QMainWindow):
         if not self.db:
             return
         self.tab_kanban = KanbanBoard(self.db)
-        self.tab_products = ProductListWidget(self.db)
+        self.tab_products = ProductsManagementWidget(self.db)
         self.tab_bom = BOMWidget(self.db)
         self.tab_inventory = InventoryWidget(self.db)
         self.tab_backlog = CollectionBacklogWidget(self.db)

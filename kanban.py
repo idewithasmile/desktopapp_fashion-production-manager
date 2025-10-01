@@ -1,11 +1,11 @@
 from typing import Dict, List
-from PySide6.QtCore import Qt, QMimeData, QTimer, QPoint
+from PySide6.QtCore import Qt, QMimeData, QTimer, QPoint, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy, QComboBox
 )
 from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor
 from models import ProductInfo
-from common import STATUSES, STATUS_BG, PREFS, BUS
+from common import STATUSES, STATUS_BG, PREFS, BUS, scale_into_box
 from db import DatabaseManager
 
 MIMETYPE = "application/x-product-id"
@@ -33,6 +33,7 @@ class ProductCard(QFrame):
         self.lay.setContentsMargins(10, 10, 10, 10)
         self.img = QLabel(); self.img.setAlignment(Qt.AlignCenter)
         self.img.setStyleSheet("border: 1px solid #ddd; background:#f5f5f5;")
+        self.img.setScaledContents(False)
         self.lay.addWidget(self.img)
         self.info = QVBoxLayout()
         self.lbl_code = QLabel(f"<b>{self.product.product_code}</b>")
@@ -48,11 +49,18 @@ class ProductCard(QFrame):
         self.lay.addLayout(self.info)
         self.pb = QProgressBar(); self.lay.addWidget(self.pb)
         if self.product.image_data:
-            px = QPixmap(); px.loadFromData(self.product.image_data)
-            self.img.setPixmap(px.scaledToHeight(118, Qt.SmoothTransformation))
+            pm = QPixmap(); pm.loadFromData(self.product.image_data)
+            self.img._orig_pm = pm
+            self._apply_card_image(pm)
         else:
             self.img.setText("No Image")
         self.pb.setValue(int(self.product.progress_pct or 0))
+
+    def _apply_card_image(self, pm: QPixmap, h: int = 118):
+        if pm and not pm.isNull():
+            spm = pm.scaledToHeight(h, Qt.SmoothTransformation)
+            self.img.setPixmap(spm)
+            self.img.setFixedHeight(spm.height())
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -83,6 +91,12 @@ class ProductCard(QFrame):
         drag.setPixmap(pm)
         drag.setHotSpot(self._press_pos)
         drag.exec(Qt.MoveAction)
+
+    def resizeEvent(self, e):
+        pm = getattr(self.img, "_orig_pm", None)
+        if isinstance(pm, QPixmap) and not pm.isNull():
+            self._apply_card_image(pm, 118)
+        super().resizeEvent(e)
 
 class _DropArea(QWidget):
     def __init__(self, on_drop, status_code, parent=None):
@@ -152,6 +166,16 @@ class KanbanColumn(QFrame):
         w.setMinimumWidth(target)
         w.setMaximumWidth(target)
 
+    def reflow(self):
+        # Fit chiều rộng và scale lại ảnh nếu thẻ có QLabel lưu pixmap gốc
+        for i in range(self.inner_l.count()):
+            it = self.inner_l.itemAt(i)
+            w = it.widget()
+            if not w: continue
+            self._fit_card_width(w)
+        # cập nhật ảnh theo chiều rộng hiện tại
+        self.update_item_images()
+
     def create_item_widget(self, image_path, title, description):
         item_widget = QWidget()
         item_layout = QVBoxLayout(item_widget)
@@ -215,9 +239,17 @@ class KanbanColumn(QFrame):
             if not it or not it.widget():
                 continue
             for child in it.widget().findChildren(QLabel):
-                if child.pixmap() and not child.pixmap().isNull():
-                    pm = child.pixmap()
-                    spm = self.load_image_with_ratio(pm, container_width)
+                # If label has original pixmap (Kanban card), rescale from original with fixed height
+                orig = getattr(child, "_orig_pm", None)
+                if isinstance(orig, QPixmap) and not orig.isNull():
+                    spm = orig.scaledToHeight(118, Qt.SmoothTransformation)
+                    child.setPixmap(spm)
+                    child.setFixedHeight(spm.height())
+                    break
+                pm = child.pixmap()
+                if pm and not pm.isNull():
+                    pm_src = getattr(child, "_orig_pm", pm)
+                    spm = self.load_image_with_ratio(pm_src, container_width)
                     child.setPixmap(spm)
                     child.setFixedHeight(spm.height())
                     break
@@ -234,13 +266,8 @@ class KanbanColumn(QFrame):
         self._fit_card_width(card)
 
     def resizeEvent(self, e):
+        QTimer.singleShot(0, self.reflow)
         super().resizeEvent(e)
-        for i in range(self.inner_l.count()):
-            it = self.inner_l.itemAt(i)
-            w = it.widget()
-            if w:
-                self._fit_card_width(w)
-        self.update_item_images()
 
     def clear_cards(self):
         for i in reversed(range(self.inner_l.count())):
@@ -248,14 +275,6 @@ class KanbanColumn(QFrame):
             if w:
                 w.setParent(None)
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        vw = self.scroll.viewport().width()
-        target = max(120, vw - self.inner_l.contentsMargins().left() - self.inner_l.contentsMargins().right() - 4)
-        for i in range(self.inner_l.count()):
-            w = self.inner_l.itemAt(i).widget()
-            if not w: continue
-            w.setMaximumWidth(target)
 
     # DnD
     def dragEnterEvent(self, e):

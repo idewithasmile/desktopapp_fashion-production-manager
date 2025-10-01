@@ -7,6 +7,8 @@ class InventoryWidget(QWidget):
     def __init__(self, db: DatabaseManager):
         super().__init__(); self.db=db
         self._ui()
+        PREFS.changed.connect(self._on_prefs_changed)
+        self.apply_density()
         BUS.data_changed.connect(self.reload)
         self.reload()
 
@@ -67,9 +69,9 @@ class InventoryWidget(QWidget):
     def apply_density(self):
         dens = PREFS.get("density")
         row_h = 68 if dens == "comfortable" else 52
-        self.tbl_m.verticalHeader().setDefaultSectionSize(row_h)
-        self.tbl_p.verticalHeader().setDefaultSectionSize(row_h)
-        for r in range(self.tbl_m.rowCount()):
-            self.tbl_m.setRowHeight(r, row_h)
-        for r in range(self.tbl_p.rowCount()):
-            self.tbl_p.setRowHeight(r, row_h)
+        self.tbl_mat.verticalHeader().setDefaultSectionSize(row_h)
+        self.tbl_prod.verticalHeader().setDefaultSectionSize(row_h)
+        for r in range(self.tbl_mat.rowCount()):
+            self.tbl_mat.setRowHeight(r, row_h)
+        for r in range(self.tbl_prod.rowCount()):
+            self.tbl_prod.setRowHeight(r, row_h)
