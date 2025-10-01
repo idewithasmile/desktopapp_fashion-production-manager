@@ -11,6 +11,7 @@ from db import DatabaseManager
 from models import ProductInfo
 from common import STATUSES, PREFS, BUS, STATUS_COLORS, scale_into_box
 from mimetypes import guess_type
+import io, unicodedata, os
 
 class NewCollectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -240,11 +241,12 @@ class ProductListWidget(QWidget):
         tools = QHBoxLayout()
         tools.addWidget(QLabel("Tìm kiếm:"))
         self.ed = QLineEdit(); self.ed.setPlaceholderText("Mã hoặc tên sản phẩm")
-        btn_find = QPushButton("Tìm"); btn_find.clicked.connect(self._load)
+        self.btn_clear = QPushButton("Xóa lọc")
         btn_add  = QPushButton("Thêm sản phẩm mới"); btn_add.clicked.connect(self._act_new)
-        tools.addWidget(self.ed); tools.addWidget(btn_find); tools.addStretch(1)
+        tools.addWidget(self.ed); tools.addWidget(self.btn_clear); tools.addStretch(1)
         tools.addWidget(btn_add)
         lay.addLayout(tools)
+        self.btn_clear.clicked.connect(self.clear_filters)
         # table
         self.tbl = QTableWidget(); self.tbl.setColumnCount(10)
         self.tbl.setHorizontalHeaderLabels(["Ảnh","Mã","Tên","SKU","Bộ sưu tập","Vải chính","Nhà CC vải","Kế hoạch SX","Xưởng","Tiến độ"])
@@ -257,6 +259,33 @@ class ProductListWidget(QWidget):
         self.tbl.customContextMenuRequested.connect(self._ctx_menu)
         lay.addWidget(self.tbl)
         self._apply_column_modes()
+        # auto filter
+        self._setup_auto_filter()
+
+    def _setup_auto_filter(self):
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(250)
+        self._filter_timer.timeout.connect(self._load)
+        def trigger():
+            self._filter_timer.start()
+            self._refresh_clear_style()
+        self.ed.textChanged.connect(trigger)
+
+    def _filters_active(self) -> bool:
+        return bool(self.ed.text().strip())
+
+    def _refresh_clear_style(self):
+        if not hasattr(self, "btn_clear"): return
+        if self._filters_active():
+            self.btn_clear.setStyleSheet("QPushButton{font-weight:600; text-decoration: underline;}")
+        else:
+            self.btn_clear.setStyleSheet("")
+
+    def clear_filters(self):
+        self.ed.clear()
+        self._load()
+        self._refresh_clear_style()
 
     def _rows(self):
         term = self.ed.text().strip()
@@ -293,6 +322,7 @@ class ProductListWidget(QWidget):
         self.tbl.resizeColumnsToContents()
         self._apply_column_modes()
         self._reentrant = False
+        self._refresh_clear_style()
 
     def reload(self):
         self._load()
@@ -415,15 +445,26 @@ class ProductsManagementWidget(QWidget):
         self.dt_from = QDateEdit(calendarPopup=True); self.dt_from.setDisplayFormat("yyyy-MM-dd")
         self.dt_to = QDateEdit(calendarPopup=True); self.dt_to.setDisplayFormat("yyyy-MM-dd")
         self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
-        self.btn_search = QPushButton("Lọc"); self.btn_reset = QPushButton("Xóa lọc")
-        self.btn_export_xlsx = QPushButton("Export Excel"); self.btn_export_pdf = QPushButton("Export PDF")
-        self.btn_import_xlsx = QPushButton("Import Excel"); self.btn_view_toggle = QPushButton("Grid/List")
+        # chỉ còn nút Xóa lọc + View + Export/Import Excel
+        self.btn_reset = QPushButton("Xóa lọc")
+        self.btn_export_xlsx = QPushButton("Export Excel")
+        self.btn_import_xlsx = QPushButton("Import Excel")
+        self.btn_view_toggle = QPushButton("Grid/List")
         for w in [self.txt_kw, self.cmb_status, self.cmb_coll, self.cmb_sprint,
                   self.sp_min, self.sp_max, self.dt_from, self.dt_to,
-                  self.btn_search, self.btn_reset, self.btn_view_toggle,
-                  self.btn_export_xlsx, self.btn_export_pdf, self.btn_import_xlsx]:
+                  self.btn_reset, self.btn_view_toggle,
+                  self.btn_export_xlsx, self.btn_import_xlsx]:
             f.addWidget(w)
         root.addLayout(f)
+
+        # LƯU GIÁ TRỊ MẶC ĐỊNH để biết khi nào đang “có lọc”
+        self._filter_defaults = {
+            "kw": "",
+            "status_idx": 0, "coll_idx": 0, "sprint_idx": 0,
+            "min": self.sp_min.value(), "max": self.sp_max.value(),
+            "from": self.dt_from.date().toString("yyyy-MM-dd"),
+            "to": self.dt_to.date().toString("yyyy-MM-dd"),
+        }
         # Views
         self.stack = QStackedLayout()
         # Table
@@ -439,12 +480,12 @@ class ProductsManagementWidget(QWidget):
         self.stack.addWidget(self.tbl); self.stack.addWidget(self.grid)
         root.addLayout(self.stack)
         # events
-        self.btn_search.clicked.connect(self.search)
         self.btn_reset.clicked.connect(self.reset_filters)
         self.btn_export_xlsx.clicked.connect(self.export_excel)
-        self.btn_export_pdf.clicked.connect(self.export_pdf)
         self.btn_import_xlsx.clicked.connect(self.import_excel)
         self.btn_view_toggle.clicked.connect(self.toggle_view)
+        # TỰ ĐỘNG LỌC khi thay đổi bất cứ điều kiện nào
+        self._setup_auto_filter()
 
     def reload_filters(self):
         self.cmb_status.blockSignals(True)
@@ -479,6 +520,7 @@ class ProductsManagementWidget(QWidget):
         rows = self.db.search_products(**flt)
         self._fill_table(rows)
         self._fill_grid(rows)
+        self._refresh_clear_style()
 
     def reset_filters(self):
         self.txt_kw.clear(); self.cmb_status.setCurrentIndex(0)
@@ -486,6 +528,7 @@ class ProductsManagementWidget(QWidget):
         self.sp_min.setValue(0); self.sp_max.setValue(100)
         self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
         self.search()
+        self._refresh_clear_style()
 
     def _fill_table(self, rows):
         self.tbl.setRowCount(0)
@@ -574,30 +617,62 @@ class ProductsManagementWidget(QWidget):
             QMessageBox.warning(self, "", "Cần pandas"); return
         path, _ = QFileDialog.getSaveFileName(self, "Lưu Excel", "", "Excel (*.xlsx)")
         if not path: return
-        rows=[]
-        for r in range(self.tbl.rowCount()):
-            rows.append({
-                "product_code": self.tbl.item(r,1).text(),
-                "product_name": self.tbl.item(r,2).text(),
-                "sku": self.tbl.item(r,3).text(),
-                "status": self.tbl.item(r,4).text(),
-                "progress": self.tbl.item(r,5).text(),
-                "collection": self.tbl.item(r,6).text(),
-                "sprint": self.tbl.item(r,7).text(),
-                "created_at": self.tbl.item(r,8).text(),
-                "updated_at": self.tbl.item(r,9).text(),
-            })
-        import pandas as pd
-        pd.DataFrame(rows).to_excel(path, index=False)
 
-    def export_pdf(self):
-        from PySide6.QtPrintSupport import QPrinter
-        from PySide6.QtGui import QPageLayout, QPageSize
-        path, _ = QFileDialog.getSaveFileName(self, "Lưu PDF", "", "PDF (*.pdf)")
-        if not path: return
-        pr = QPrinter(QPrinter.HighResolution); pr.setOutputFormat(QPrinter.PdfFormat); pr.setOutputFileName(path)
-        pr.setPageOrientation(QPageLayout.Landscape); pr.setPageSize(QPageSize(QPageSize.A4))
-        self.tbl.render(pr)
+        headers = [
+            "TÊN MÃ NA", "Tên", "Hình ảnh", "Số lượng sx",
+            "Tên vải", "Nhà cung cấp vải",
+            "Định mức x1", "Định mức sx", "Vải gửi xưởng", "NPL", "Tên xưởng sx"
+        ]
+
+        shown_codes = []
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, 1)
+            if it: shown_codes.append(it.text().strip())
+
+        krows = self.db.kanban_products()
+        by_code = {str(r.get("product_code") or "").strip(): r for r in krows}
+
+        rows, images = [], []
+        for code in shown_codes:
+            kr = by_code.get(code, {})
+            name = kr.get("product_name") or ""
+            img_bytes = kr.get("image_data")
+            prod_qty = kr.get("production_qty") or 0
+            per_unit = kr.get("per_unit_qty") or 0.0
+            dinh_muc_sx = (per_unit or 0.0) * (prod_qty or 0)
+            vai_gui_xuong = dinh_muc_sx
+
+            rows.append({
+                "TÊN MÃ NA": code,
+                "Tên": name,
+                "Hình ảnh": "",
+                "Số lượng sx": prod_qty,
+                "Tên vải": kr.get("main_fabric") or "",
+                "Nhà cung cấp vải": kr.get("fabric_supplier_name") or "",
+                "Định mức x1": per_unit,
+                "Định mức sx": dinh_muc_sx,
+                "Vải gửi xưởng": vai_gui_xuong,
+                "NPL": "",
+                "Tên xưởng sx": kr.get("factory_name") or "",
+            })
+            images.append(img_bytes)
+
+        writer = pd.ExcelWriter(path, engine="xlsxwriter")
+        df = pd.DataFrame(rows, columns=headers)
+        df.to_excel(writer, sheet_name="Products", index=False)
+        ws = writer.sheets["Products"]
+        ws.set_column(0, 0, 18)
+        ws.set_column(1, 1, 26)
+        ws.set_column(2, 2, 18)
+        ws.set_column(3, 10, 18)
+
+        img_col = headers.index("Hình ảnh")
+        for i, b in enumerate(images):
+            if not b:
+                continue
+            bio = io.BytesIO(b)
+            ws.insert_image(i + 1, img_col, "", {"image_data": bio, "x_scale": 0.6, "y_scale": 0.6})
+        writer.close()
 
     def import_excel(self):
         try:
@@ -606,20 +681,72 @@ class ProductsManagementWidget(QWidget):
             QMessageBox.warning(self, "", "Cần pandas"); return
         path, _ = QFileDialog.getOpenFileName(self, "Chọn Excel", "", "Excel (*.xlsx *.xls)")
         if not path: return
+
         df = pd.read_excel(path)
-        need = {"product_code","product_name","sku"}
-        cols_lower = set(map(str.lower, df.columns))
-        if not need.issubset(cols_lower):
-            QMessageBox.warning(self, "", "Thiếu cột: product_code, product_name, sku"); return
+
+        def norm(s: str) -> str:
+            s = (s or "").strip().lower()
+            s = unicodedata.normalize("NFD", s)
+            s = "".join(ch for ch in s if not unicodedata.combining(ch))
+            return " ".join(s.split())
+
+        want = ["ten ma na", "ten"]
+        cmap = {norm(c): c for c in df.columns}
+        if not all(k in cmap for k in want):
+            QMessageBox.warning(self, "", "Thiếu cột bắt buộc: 'TÊN MÃ NA', 'Tên'"); return
+
+        mats = self.db.list_materials()
+        mats_by_name = {norm(m["material_name"]): m for m in mats}
+
+        col_img = cmap.get("hinh anh")
+        col_matname = cmap.get("ten vai")
+        col_dmx1 = cmap.get("dinh muc x1")
+
         for _, r in df.iterrows():
-            self.db.upsert_product(
-                str(r.get("product_code","")).strip(),
-                str(r.get("product_name","")).strip(),
-                str(r.get("sku","")).strip(),
-                str(r.get("status") or "") or None,
-                None, None,
-                int(r.get("progress")) if str(r.get("progress")) != "nan" else None
-            )
+            code = str(r[cmap["ten ma na"]]).strip() if not pd.isna(r.get(cmap["ten ma na"])) else ""
+            name = str(r[cmap["ten"]]).strip() if not pd.isna(r.get(cmap["ten"])) else ""
+            if not code:
+                continue
+
+            try:
+                self.db.upsert_product(code, name, None, None)
+            except Exception as e:
+                QMessageBox.critical(self, "Lỗi", f"Upsert '{code}' thất bại: {e}")
+                continue
+
+            pid = self.db.product_id_by_code(code)
+
+            if col_img:
+                ipath = r.get(col_img)
+                ipath = str(ipath).strip() if isinstance(ipath, str) else ""
+                if ipath and os.path.exists(ipath) and pid:
+                    try:
+                        self.db.add_product_image(int(pid), ipath, 1)
+                    except Exception:
+                        pass
+
+            if col_matname and col_dmx1:
+                mat_name = r.get(col_matname)
+                per_unit = r.get(col_dmx1)
+                if isinstance(mat_name, str) and str(mat_name).strip():
+                    key = norm(str(mat_name))
+                    m = mats_by_name.get(key)
+                    try:
+                        per_unit = float(per_unit) if per_unit is not None and str(per_unit) != "nan" else None
+                    except Exception:
+                        per_unit = None
+                    if m and per_unit:
+                        lines = [{
+                            "material_code": m["material_code"],
+                            "per_unit_qty": per_unit,
+                            "wastage_pct": None,
+                            "is_main_fabric": 1
+                        }]
+                        try:
+                            self.db.bom_upsert(code, 1, None, lines)
+                        except Exception:
+                            pass
+
         self.search()
 
     def reflow(self):
@@ -637,6 +764,54 @@ class ProductsManagementWidget(QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         QTimer.singleShot(0, self.reflow)
+
+    # ----- Auto filter helpers -----
+    def _ensure_filter_timer(self):
+        if getattr(self, "_filter_timer", None): return
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(250)  # debounce
+        self._filter_timer.timeout.connect(self.search)
+
+    def _on_filter_changed(self, *args):
+        self._ensure_filter_timer()
+        self._filter_timer.start()
+        self._refresh_clear_style()
+
+    def _setup_auto_filter(self):
+        self._ensure_filter_timer()
+        widgets = [self.txt_kw, self.cmb_status, self.cmb_coll, self.cmb_sprint,
+                   self.sp_min, self.sp_max, self.dt_from, self.dt_to]
+        for w in widgets:
+            if isinstance(w, QLineEdit):
+                w.textChanged.connect(self._on_filter_changed)
+                try: w.returnPressed.connect(self.search)
+                except Exception: pass
+            elif isinstance(w, QComboBox):
+                w.currentIndexChanged.connect(self._on_filter_changed)
+            elif isinstance(w, (QSpinBox, QDoubleSpinBox)):
+                w.valueChanged.connect(self._on_filter_changed)
+            elif isinstance(w, QDateEdit):
+                w.dateChanged.connect(self._on_filter_changed)
+
+    def _filters_active(self) -> bool:
+        d = getattr(self, "_filter_defaults", {})
+        if self.txt_kw.text().strip() != d.get("kw", ""): return True
+        if self.cmb_status.currentIndex() != d.get("status_idx", 0): return True
+        if self.cmb_coll.currentIndex() != d.get("coll_idx", 0): return True
+        if self.cmb_sprint.currentIndex() != d.get("sprint_idx", 0): return True
+        if self.sp_min.value() != d.get("min", 0): return True
+        if self.sp_max.value() != d.get("max", 100): return True
+        if self.dt_from.date().toString("yyyy-MM-dd") != d.get("from"): return True
+        if self.dt_to.date().toString("yyyy-MM-dd") != d.get("to"): return True
+        return False
+
+    def _refresh_clear_style(self):
+        if not hasattr(self, "btn_reset"): return
+        self.btn_reset.setStyleSheet(
+            "QPushButton{font-weight:600; text-decoration: underline;}"
+            if self._filters_active() else ""
+        )
 
 
 class ProductFormDialog(QDialog):

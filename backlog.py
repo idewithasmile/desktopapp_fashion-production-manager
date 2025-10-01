@@ -3,10 +3,10 @@ import json
 from typing import Optional, Callable
 
 from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer
-from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap
+from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
-    QAbstractItemView, QScrollArea, QMessageBox, QMenu, QInputDialog
+    QAbstractItemView, QScrollArea, QMessageBox, QMenu, QInputDialog, QSizePolicy
 )
 
 from db import DatabaseManager
@@ -108,15 +108,39 @@ class CollectionSection(QWidget):
         self._ui()
 
     def _ui(self):
-        root = QVBoxLayout(self); root.setContentsMargins(8, 8, 8, 8)
+        root = QVBoxLayout(self); root.setContentsMargins(8, 8, 8, 12); root.setSpacing(8)
+        self.setObjectName("CollectionSection")
 
-        # Header
-        hdr = QHBoxLayout()
-        self.lbl = QLabel()
+        # Neutral styling based on palette (no fill color, thin border, bold title)
+        pal = self.palette()
+        is_dark = pal.color(QPalette.Window).value() < 128
+        border = "#3a3f45" if is_dark else "#d0d7de"
+        text = "#e6e6e6" if is_dark else "#222"
+        self.setStyleSheet(f"""
+#CollectionSection {{
+    background: transparent;
+    border: 1px solid {border};
+    border-radius: 10px;
+    padding: 8px;
+}}
+#CollectionHeader {{
+    background: transparent;
+    padding: 6px 10px;
+}}
+#CollectionHeader QLabel {{
+    font-weight: 600;
+    color: {text};
+}}
+""")
+
+        # Header with bold title and menu (no color chip)
+        hdrw = QWidget(self); hdrw.setObjectName("CollectionHeader")
+        hdr = QHBoxLayout(hdrw); hdr.setContentsMargins(0, 0, 0, 0); hdr.setSpacing(8)
+        self.lbl = QLabel(f"{self.coll.get('code')} · {self.coll.get('name')}"); self.lbl.setStyleSheet("font-weight:600;")
         self.btn_menu = QPushButton("⋯"); self.btn_menu.setFixedWidth(28)
         self.btn_menu.clicked.connect(lambda: self._menu(self.btn_menu))
         hdr.addWidget(self.lbl); hdr.addStretch(1); hdr.addWidget(self.btn_menu)
-        root.addLayout(hdr)
+        root.addWidget(hdrw)
 
         # List
         self.lst = ProductList(self.coll["id"], self._refresh_title)
@@ -144,7 +168,7 @@ class CollectionSection(QWidget):
             "QMenu { background:#ffffff; color:#111; border:1px solid #ccc; }"
             "QMenu::item:selected { background:#e9f2ff; color:#111; }"
         )
-        act_rename = QAction("Đổi tên", self)
+        act_rename = QAction("Đổi tên bộ sưu tập", self)
         act_delete = QAction("Xóa bộ sưu tập", self); act_delete.setEnabled(self.lst.count() == 0)
         act_rename.triggered.connect(self._rename_collection)
         act_delete.triggered.connect(self._delete_collection)
@@ -255,7 +279,7 @@ class BacklogBoard(QWidget):
 
         # Top bar
         bar = QHBoxLayout()
-        self.btn_new_coll = QPushButton("Thêm bộ sưu tập"); self.btn_new_coll.clicked.connect(self._new_collection)
+        self.btn_new_coll = QPushButton("Tạo bộ sưu tập"); self.btn_new_coll.clicked.connect(self._new_collection)
         btn_refresh = QPushButton("Làm mới"); btn_refresh.clicked.connect(self.reload_all)
         bar.addWidget(self.btn_new_coll); bar.addStretch(1); bar.addWidget(btn_refresh)
         root.addLayout(bar)
@@ -264,7 +288,7 @@ class BacklogBoard(QWidget):
 
         # Left: backlog
         left = QVBoxLayout()
-        self.lbl_backlog = QLabel("Backlog (chưa thuộc bộ sưu tập)")
+        self.lbl_backlog = QLabel("Chưa thuộc bộ sưu tập")
         left.addWidget(self.lbl_backlog)
 
         self.btn_add_product = QPushButton("+ Thêm sản phẩm")
@@ -284,20 +308,23 @@ class BacklogBoard(QWidget):
         body.addLayout(left, 4)
 
         # Right: scrollable collections
-        self.scroll = QScrollArea()
+        self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
-        self.wrap = QWidget()
-        self.scroll_lay = QVBoxLayout(self.wrap)
-        self.scroll.setWidget(self.wrap)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._scroll_body = QWidget(self.scroll)
+        self.scroll_lay = QVBoxLayout(self._scroll_body)
+        self.scroll_lay.setAlignment(Qt.AlignTop)
+        self.scroll.setWidget(self._scroll_body)
         body.addWidget(self.scroll, 8)
 
         root.addLayout(body)
 
     def _new_collection(self):
-        code, ok = QInputDialog.getText(self, "Thêm bộ sưu tập", "Mã:")
+        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã bộ sưu tập:")
         if not ok or not code.strip():
             return
-        name, ok2 = QInputDialog.getText(self, "Thêm bộ sưu tập", "Tên:")
+        name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
         if not ok2 or not name.strip():
             return
         try:
@@ -332,9 +359,9 @@ class BacklogBoard(QWidget):
         from PySide6.QtWidgets import QInputDialog
         ids = [int(it.data(Qt.UserRole)) for it in self.lst_backlog.selectedItems() if it.data(Qt.UserRole)]
         if len(ids) < 2: return
-        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã:")
+        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã bộ sưu tập:")
         if not ok or not code.strip(): return
-        name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên:")
+        name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
         if not ok2 or not name.strip(): return
         try:
             # create collection
@@ -374,10 +401,13 @@ class BacklogBoard(QWidget):
         cols = self.db.query("SELECT id, code, name FROM dbo.collections WHERE active=1 ORDER BY code")
         for c in cols:
             sec = CollectionSection(self.db, c)
+            sec.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             sec.changed.connect(self.reload_all)
             self.sections.append(sec)
             self.scroll_lay.addWidget(sec)
         self.scroll_lay.addStretch(1)
+        # ensure scroll visible to bottom when newly added
+        QTimer.singleShot(0, lambda: self.scroll.ensureVisible(0, self._scroll_body.height(), 0, 0))
 
 
 # Backward-compatible alias

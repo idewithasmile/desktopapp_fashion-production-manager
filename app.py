@@ -39,6 +39,13 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         lay.addWidget(self.tabs)
+        # Allow dragging tabs to reorder and persist order
+        try:
+            tb = self.tabs.tabBar()
+            tb.setMovable(True)
+            tb.tabMoved.connect(self._save_tab_order)
+        except Exception:
+            pass
         self.statusBar().showMessage("Sẵn sàng")
 
     def _add_settings_menu(self):
@@ -145,8 +152,52 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.tab_products, "📦 Sản phẩm")
         self.tabs.addTab(self.tab_bom, "BOM")
         self.tabs.addTab(self.tab_inventory, "📊 Tồn kho")
-        self.tabs.addTab(self.tab_backlog, "Backlog bộ sưu tập")
+        self.tabs.addTab(self.tab_backlog, "Bộ sưu tập")
+        # Set stable object names for tabs to persist their order
+        try:
+            for i in range(self.tabs.count()):
+                w = self.tabs.widget(i)
+                if not w.objectName():
+                    t = self.tabs.tabText(i).strip().lower().replace(" ", "_")
+                    w.setObjectName(f"tab_{t}")
+            self._restore_tab_order()
+        except Exception:
+            pass
         BUS.data_changed.connect(self._on_data_changed)
+
+    def _tab_order_key(self):
+        return "ui.tab_order.v1"
+
+    def _save_tab_order(self):
+        try:
+            order = []
+            for i in range(self.tabs.count()):
+                w = self.tabs.widget(i)
+                if not w.objectName():
+                    t = self.tabs.tabText(i).strip().lower().replace(" ", "_")
+                    w.setObjectName(f"tab_{t}")
+                order.append(w.objectName())
+            PREFS.set(self._tab_order_key(), order)
+        except Exception:
+            pass
+
+    def _restore_tab_order(self):
+        try:
+            order = PREFS.get(self._tab_order_key()) or []
+            if not order:
+                return
+            def idx_of(objname):
+                for i in range(self.tabs.count()):
+                    if self.tabs.widget(i).objectName() == objname:
+                        return i
+                return -1
+            tb = self.tabs.tabBar()
+            for target, name in enumerate(order):
+                cur = idx_of(name)
+                if cur >= 0 and cur != target:
+                    tb.moveTab(cur, target)
+        except Exception:
+            pass
 
     def _on_data_changed(self, entity: str, action: str, ids: list, fields: dict):
         print("RELOAD:", entity, action, ids, fields)
