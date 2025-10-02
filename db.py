@@ -423,3 +423,197 @@ class DatabaseManager:
             except Exception:
                 continue
         return None
+
+    def product_primary_image_blob(self, product_id: int):
+        r = self.query(
+            "SELECT TOP 1 COALESCE(thumb, bytes) AS blob "
+            "FROM dbo.product_images WHERE product_id=? "
+            "ORDER BY is_primary DESC, id DESC", [int(product_id)]
+        )
+        return r[0]["blob"] if r else None
+
+    def _conn(self):
+        """Helper to get a connection for transaction management"""
+        return pyodbc.connect(self.connection_string, autocommit=False)
+
+    # --- BOM Methods ---
+    def product_id_by_code(self, code: str):
+        r = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
+        return int(r[0]["id"]) if r else None
+
+    def list_materials(self):
+        return self.query("""
+            SELECT material_code, material_name, material_type, unit
+            FROM dbo.materials ORDER BY material_code
+        """)
+
+    def material_by_code(self, code: str):
+        r = self.query("""
+            SELECT TOP 1 material_code, material_name, material_type, unit, id
+            FROM dbo.materials WHERE material_code=?
+        """, [code])
+        return r[0] if r else None
+
+    def product_bom(self, product_code: str):
+        return self.query("""
+            SELECT m.material_code, m.material_name, m.material_type, m.unit,
+                   bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
+            FROM dbo.products p
+            JOIN dbo.product_boms b   ON b.product_id = p.id AND b.is_active = 1
+            JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
+            JOIN dbo.materials m      ON m.id = bl.material_id
+            WHERE p.product_code = ?
+            ORDER BY bl.is_main_fabric DESC, m.material_code
+        """, [product_code])
+
+    def active_bom_lines_of(self, product_code: str):
+        # dùng để "Sao chép từ sản phẩm…"
+        return self.product_bom(product_code)
+
+    def get_max_bom_version(self, product_code: str) -> int:
+        r = self.query("""
+            SELECT ISNULL(MAX(b.version_no), 0) AS v
+            FROM dbo.product_boms b
+            JOIN dbo.products p ON p.id = b.product_id
+            WHERE p.product_code = ?
+        """, [product_code])
+        return int(r[0]["v"]) if r else 0
+
+    def bom_upsert(self, product_code: str, version_no: int | None, notes: str | None, lines: list[dict]):
+        """
+        lines: [{material_code, per_unit_qty, wastage_pct, is_main_fabric}, ...]
+        Ưu tiên gọi proc JSON nếu có. Fallback chèn tay trong 1 transaction.
+        """
+        # 1) Thử proc JSON (mới)
+        payload = json.dumps(lines, ensure_ascii=False)
+        for proc in ("usp_bom_upsert", "sp_bom_upsert"):
+            try:
+                self.exec_proc(proc, [product_code, int(version_no or 0), notes, payload])
+                return
+            except Exception:
+                pass
+
+        # 2) Fallback: chèn tay
+        pid = self.product_id_by_code(product_code)
+        if not pid:
+            raise RuntimeError(f"Không tìm thấy sản phẩm '{product_code}'")
+
+        # chọn version
+        v = int(version_no) if version_no else (self.get_max_bom_version(product_code) + 1)
+
+        cn = self._conn()   # giả định DatabaseManager có _conn() trả pyodbc.Connection
+        cur = cn.cursor()
+        try:
+            # bỏ active hiện tại
+            cur.execute("UPDATE dbo.product_boms SET is_active=0 WHERE product_id=?", pid)
+            # tạo bom mới
+            cur.execute("""
+                INSERT INTO dbo.product_boms(product_id, version_no, is_active, notes)
+                OUTPUT INSERTED.id
+                VALUES (?, ?, 1, ?)
+            """, pid, v, notes)
+            bom_id = cur.fetchone()[0]
+
+            # chèn dòng
+            for ln in lines:
+                mc = (ln.get("material_code") or "").strip()
+                if not mc:
+                    continue
+                cur.execute("SELECT TOP 1 id FROM dbo.materials WHERE material_code=?", mc)
+                row = cur.fetchone()
+                if not row:
+                    raise RuntimeError(f"NVL không tồn tại: {mc}")
+                mid = int(row[0])
+                per = float(ln.get("per_unit_qty") or 0.0)
+                wast = float(ln.get("wastage_pct") or 0.0)
+                main = 1 if ln.get("is_main_fabric") else 0
+                cur.execute("""
+                    INSERT INTO dbo.product_bom_lines(bom_id, material_id, per_unit_qty, wastage_pct, is_main_fabric)
+                    VALUES (?, ?, ?, ?, ?)
+                """, bom_id, mid, per, wast, main)
+
+            cn.commit()
+        except Exception:
+            cn.rollback()
+            raise
+
+    # ==== helper: kiểm tra object tồn tại (view/bảng) ====
+    def _obj_exists(self, name: str) -> bool:
+        return bool(self.query("SELECT 1 FROM sys.objects WHERE object_id=OBJECT_ID(?)", [name]))
+
+    def _col_exists(self, table: str, col: str) -> bool:
+        return bool(self.query("SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?", [table, col]))
+
+    def product_full_table(self, kw: str|None=None, status: str|None=None,
+                           coll_id: int|None=None, sprint_id: int|None=None,
+                           prog_min: int=0, prog_max: int=100,
+                           created_from: str|None=None, created_to: str|None=None,
+                           limit: int=1000) -> list[dict]:
+        has_prog   = self._obj_exists('dbo.v_products_with_progress')
+        has_mf     = self._obj_exists('dbo.v_product_main_fabric')
+        has_onhand = self._obj_exists('dbo.v_product_onhand')
+        has_wo     = self._obj_exists('dbo.v_work_orders')
+        has_created= self._col_exists('dbo.products','created_at')
+        has_updated= self._col_exists('dbo.products','updated_at')
+
+        sel = [
+            "p.id","p.product_code","p.product_name","p.sku","p.status",
+            "c.name AS collection_name","sp.name AS sprint_name",
+            ("COALESCE(v.progress_pct,0) AS progress" if has_prog else "CAST(0 AS INT) AS progress"),
+            ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
+            ("mf.fabric_supplier_name"          if has_mf else "NULL AS fabric_supplier_name"),
+            ("inv.onhand_qty"                   if has_onhand else "NULL AS onhand_qty"),
+            ("wo.planned_qty"                   if has_wo else "NULL AS planned_qty"),
+            ("wo.factory_name"                  if has_wo else "NULL AS factory_name"),
+            ("p.created_at"                     if has_created else "NULL AS created_at"),
+            ("p.updated_at"                     if has_updated else "NULL AS updated_at"),
+        ]
+
+        sql = [
+            f"SELECT TOP ({int(limit)}) " + ", ".join(sel),
+            "FROM dbo.products p",
+            "LEFT JOIN dbo.collections c ON c.id=p.collection_id",
+            "LEFT JOIN dbo.sprints sp ON sp.id=p.sprint_id",
+        ]
+        if has_prog:
+            sql.append("LEFT JOIN dbo.v_products_with_progress v ON v.id=p.id")
+        if has_mf:
+            sql.append("LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id=p.id")
+        if has_onhand:
+            sql.append("""
+            LEFT JOIN (
+                SELECT product_id, SUM(qty_on_hand) AS onhand_qty
+                FROM dbo.v_product_onhand
+                GROUP BY product_id
+            ) inv ON inv.product_id=p.id
+            """)
+        if has_wo:
+            sql.append("""
+            OUTER APPLY (
+                SELECT TOP 1 planned_qty, factory_name
+                FROM dbo.v_work_orders w
+                WHERE w.product_code = p.product_code
+                ORDER BY 
+                    CASE WHEN w.planned_start IS NULL THEN 1 ELSE 0 END,  -- nulls last
+                    w.planned_start DESC,
+                    w.id DESC
+            ) wo
+            """)
+
+        where, args = ["1=1"], []
+        if kw:
+            like = f"%{kw.strip()}%"; where.append("(p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)")
+            args += [like, like, like]
+        if status:
+            where.append("p.status=?"); args.append(status)
+        if coll_id:
+            where.append("p.collection_id=?"); args.append(int(coll_id))
+        if sprint_id:
+            where.append("p.sprint_id=?"); args.append(int(sprint_id))
+        if has_prog:
+            where.append("COALESCE(v.progress_pct,0) BETWEEN ? AND ?"); args += [int(prog_min), int(prog_max)]
+        # KHÔNG áp dụng lọc created_from/created_to để tránh clash kiểu
+
+        sql.append("WHERE " + " AND ".join(where))
+        sql.append("ORDER BY " + ("p.updated_at DESC" if has_updated else "p.product_code"))
+        return self.query("\n".join(sql), args)

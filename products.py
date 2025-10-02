@@ -6,12 +6,20 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox, QInputDialog, QMenu, QHeaderView, QTabWidget, QTextEdit, QDateEdit, QStackedLayout,
     QListWidget, QListWidgetItem, QSpinBox
 )
-from PySide6.QtGui import QAction, QPixmap, QIcon
+from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader
+from PySide6.QtCore import QBuffer, QByteArray
 from db import DatabaseManager
 from models import ProductInfo
 from common import STATUSES, PREFS, BUS, STATUS_COLORS, scale_into_box
 from mimetypes import guess_type
 import io, unicodedata, os
+
+def _pm_from_blob(blob) -> QPixmap:
+    pm = QPixmap()
+    if not blob: return pm
+    try: pm.loadFromData(bytes(blob))
+    except Exception: pass
+    return pm
 
 class NewCollectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -154,7 +162,7 @@ class ProductDialog(QDialog):
 
     def _new_collection(self):
         dlg = NewCollectionDialog(self)
-        if dlg.exec() != dlg.Accepted:
+        if dlg.exec() != QDialog.Accepted:
             return
         code, name = dlg.data()
         if not code or not name:
@@ -431,6 +439,8 @@ class ProductsManagementWidget(QWidget):
         self.reload_filters()
         self.search()
         self.stack.currentChanged.connect(lambda _: self.reflow())
+        self._bus_connect()
+        self.tbl.itemDoubleClicked.connect(self._on_table_dbl)
 
     def _ui(self):
         root = QVBoxLayout(self)
@@ -468,12 +478,31 @@ class ProductsManagementWidget(QWidget):
         # Views
         self.stack = QStackedLayout()
         # Table
-        self.tbl = QTableWidget(0, 11)
-        self.tbl.setHorizontalHeaderLabels(["", "Mã", "Tên sản phẩm", "SKU", "Trạng thái", "%", "Collection", "Sprint", "Tạo", "Cập nhật", "Actions"])
+        self.tbl = QTableWidget()
+        headers = [
+            "Ảnh","Mã","Tên","SKU","Trạng thái","Tiến độ",
+            "Bộ sưu tập","Sprint",
+            "Vải chính","Nhà CC vải",
+            "Kế hoạch SX","Xưởng","Tồn kho",
+            "Tạo lúc","Cập nhật"
+        ]
+        self._col_keys = [
+            None, "product_code","product_name","sku","status","progress",
+            "collection_name","sprint_name",
+            "main_fabric","fabric_supplier_name",
+            "planned_qty","factory_name","onhand_qty",
+            "created_at","updated_at"
+        ]
+        self.tbl.setColumnCount(len(headers))
+        self.tbl.setHorizontalHeaderLabels(headers)
+        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.tbl.horizontalHeader().setStretchLastSection(True)
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setIconSize(QSize(40,40))
         self.tbl.setAlternatingRowColors(True)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl.customContextMenuRequested.connect(self._table_context_menu)
         # Grid
         self.grid = QListWidget(); self.grid.setViewMode(QListWidget.IconMode); self.grid.setIconSize(QSize(160,160))
         self.grid.setResizeMode(QListWidget.Adjust); self.grid.setMovement(QListWidget.Static); self.grid.setSpacing(12)
@@ -517,10 +546,11 @@ class ProductsManagementWidget(QWidget):
 
     def search(self):
         flt = self.filters()
-        rows = self.db.search_products(**flt)
+        rows = self.db.product_full_table(**flt)   # <— dùng truy vấn đầy đủ
         self._fill_table(rows)
         self._fill_grid(rows)
-        self._refresh_clear_style()
+        if hasattr(self, "_refresh_clear_style"):
+            self._refresh_clear_style()
 
     def reset_filters(self):
         self.txt_kw.clear(); self.cmb_status.setCurrentIndex(0)
@@ -534,36 +564,33 @@ class ProductsManagementWidget(QWidget):
         self.tbl.setRowCount(0)
         for r in rows:
             row = self.tbl.rowCount(); self.tbl.insertRow(row)
-            it_thumb = QTableWidgetItem()
-            # Prefer bytes from view
-            thumb_row = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=?", [int(r["id"])])
-            pm = QPixmap()
-            if thumb_row and thumb_row[0].get("thumb"):
-                pm.loadFromData(thumb_row[0]["thumb"])
-            else:
-                # Fallback to any path/url if available
-                img_path = r.get("thumb") or self.db.product_primary_image(int(r["id"]))
-                pm = scale_into_box(QPixmap(img_path or ""), QSize(40,40))
-            it_thumb.setIcon(QIcon(scale_into_box(pm, QSize(40,40))))
-            self.tbl.setItem(row, 0, it_thumb)
-            it_code = QTableWidgetItem(str(r["product_code"])); it_code.setData(Qt.UserRole, int(r["id"]))
-            self.tbl.setItem(row, 1, it_code)
-            self.tbl.setItem(row, 2, QTableWidgetItem(r.get("product_name") or ""))
-            self.tbl.setItem(row, 3, QTableWidgetItem(r.get("sku") or ""))
-            st = r.get("status") or ""
-            it_st = QTableWidgetItem(st)
-            from PySide6.QtGui import QColor
-            it_st.setBackground(QColor(STATUS_COLORS.get(st, "#cccccc")))
-            self.tbl.setItem(row, 4, it_st)
-            self.tbl.setItem(row, 5, QTableWidgetItem(str(int(r.get("progress") or 0))))
-            self.tbl.setItem(row, 6, QTableWidgetItem(r.get("collection_name") or ""))
-            self.tbl.setItem(row, 7, QTableWidgetItem(r.get("sprint_name") or ""))
-            self.tbl.setItem(row, 8, QTableWidgetItem(str(r.get("created_at"))[:19] if r.get("created_at") else ""))
-            self.tbl.setItem(row, 9, QTableWidgetItem(str(r.get("updated_at"))[:19] if r.get("updated_at") else ""))
-            btn = QPushButton("⋯"); btn.setProperty("pid", int(r["id"]))
-            btn.clicked.connect(self._row_menu)
-            self.tbl.setCellWidget(row, 10, btn)
-        self.tbl.resizeColumnsToContents(); self.tbl.setColumnWidth(0, 48); self.tbl.setColumnWidth(10, 80)
+
+            # Ảnh (blob)
+            it0 = QTableWidgetItem()
+            blob = r.get("thumb")
+            pm = _pm_from_blob(blob)
+            it0.setIcon(QIcon(pm))
+            it0.setData(Qt.UserRole, int(r["id"]))  # lưu pid vào cột 0
+            self.tbl.setItem(row, 0, it0)
+
+            # Các cột còn lại theo _col_keys
+            for c, key in enumerate(self._col_keys[1:], start=1):
+                val = r.get(key) if key else ""
+                if key in ("created_at","updated_at") and val:
+                    val = str(val)[:19]
+                if key in ("progress",) and val is not None:
+                    try: val = int(val)
+                    except Exception: pass
+                it = QTableWidgetItem("" if val is None else str(val))
+                # lưu id ở cột Mã để tiện thao tác
+                if c == 1:
+                    it.setData(Qt.UserRole, int(r["id"]))
+                # tô nền theo trạng thái
+                if key == "status":
+                    from PySide6.QtGui import QColor
+                    it.setBackground(QColor(STATUS_COLORS.get(str(val), "#cccccc")))
+                self.tbl.setItem(row, c, it)
+
         QTimer.singleShot(0, self.reflow)
 
     def _fill_grid(self, rows):
@@ -589,6 +616,18 @@ class ProductsManagementWidget(QWidget):
         self.stack.setCurrentIndex(1 - self.stack.currentIndex())
         QTimer.singleShot(0, self.reflow)
 
+    def _table_context_menu(self, pos):
+        row = self.tbl.indexAt(pos).row()
+        pid = self._pid_from_row(row)
+        if not pid: return
+        
+        m = QMenu(self)
+        a_edit = m.addAction("Sửa"); a_del = m.addAction("Xóa"); a_view = m.addAction("Xem chi tiết")
+        act = m.exec(self.tbl.viewport().mapToGlobal(pos))
+        if act == a_edit: self._edit_product(int(pid))
+        elif act == a_del: self._delete_product(int(pid))
+        elif act == a_view: self._view_product(int(pid))
+
     def _row_menu(self):
         btn = self.sender(); pid = btn.property("pid")
         m = QMenu(self)
@@ -600,7 +639,7 @@ class ProductsManagementWidget(QWidget):
 
     def _edit_product(self, pid: int):
         dlg = ProductFormDialog(self.db, pid=pid, parent=self)
-        if dlg.exec() == dlg.Accepted:
+        if dlg.exec() == QDialog.Accepted:
             self.search()
 
     def _delete_product(self, pid: int):
@@ -813,6 +852,34 @@ class ProductsManagementWidget(QWidget):
             if self._filters_active() else ""
         )
 
+    def _bus_connect(self):
+        try: BUS.data_changed.disconnect(self._on_bus)
+        except Exception: pass
+        BUS.data_changed.connect(self._on_bus)
+        self._bus_reload_pending = False
+
+    def _on_bus(self, entity, action, ids, fields):
+        if entity != "products": return
+        if self._bus_reload_pending: return
+        self._bus_reload_pending = True
+        QTimer.singleShot(150, self._do_bus_reload)
+
+    def _do_bus_reload(self):
+        self._bus_reload_pending = False
+        self.search()
+
+    def _pid_from_row(self, row: int) -> int | None:
+        for c in range(self.tbl.columnCount()):
+            it = self.tbl.item(row, c)
+            if it is not None:
+                v = it.data(Qt.UserRole)
+                if v: return int(v)
+        return None
+
+    def _on_table_dbl(self, it):
+        pid = self._pid_from_row(it.row())
+        if pid: self._view_product(int(pid))
+
 
 class ProductFormDialog(QDialog):
     def __init__(self, db: DatabaseManager, pid: int | None = None, read_only: bool = False, parent=None):
@@ -864,10 +931,15 @@ class ProductFormDialog(QDialog):
         ix = self.cmb_status.findData(r.get("status")); self.cmb_status.setCurrentIndex(max(0, ix))
         self._set_combo_by_value(self.cmb_coll, r.get("collection_id"))
         self._set_combo_by_value(self.cmb_sprint, r.get("sprint_id"))
-        imgs = self.db.query("SELECT id,image_url,is_primary FROM dbo.product_images WHERE product_id=? ORDER BY is_primary DESC, id DESC", [int(self.pid)])
+        imgs = self.db.query(
+            "SELECT id, is_primary, mime, thumb, bytes FROM dbo.product_images "
+            "WHERE product_id=? ORDER BY is_primary DESC, id DESC", [int(self.pid)]
+        )
         self.lst_img.clear()
         for im in imgs:
-            it = QListWidgetItem(QIcon(scale_into_box(QPixmap(im.get("image_url") or ""), QSize(160,160))), im.get("image_url") or "")
+            blob = im.get("thumb") or im.get("bytes")
+            pm = _pm_from_blob(blob)
+            it = QListWidgetItem(QIcon(pm), f"#{im['id']}")
             it.setData(Qt.UserRole, int(im["id"]))
             if im.get("is_primary"): it.setText(f"★ {it.text()}")
             self.lst_img.addItem(it)

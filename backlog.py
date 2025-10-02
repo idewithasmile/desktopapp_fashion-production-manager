@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer
 from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
-    QAbstractItemView, QScrollArea, QMessageBox, QMenu, QInputDialog, QSizePolicy
+    QAbstractItemView, QScrollArea, QMessageBox, QMenu, QInputDialog, QSizePolicy, QDialog
 )
 
 from db import DatabaseManager
@@ -210,15 +210,18 @@ class CollectionSection(QWidget):
 
     def _create_product(self):
         dlg = ProductDialog(self.db)
-        if dlg.exec() == dlg.Accepted:
-            # assign new product into this collection if exists
+        if dlg.exec() == QDialog.Accepted:
             code = dlg.ed_code.text().strip()
             pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
             if pid:
                 try:
-                    self.db.exec_proc("usp_assign_products_to_collection", [int(self.coll["id"]), json.dumps([int(pid[0]['id'])])])
+                    self.db.exec_proc("usp_assign_products_to_collection",
+                                      [int(self.coll["id"]), json.dumps([int(pid[0]['id'])])])
                 except Exception as e:
-                    QMessageBox.critical(self, "Lỗi", str(e))
+                    QMessageBox.critical(self, "Error", str(e))
+                # thông báo cho tab Sản phẩm
+                try: BUS.data_changed.emit("products","upsert",[int(pid[0]['id'])],{"code":code})
+                except Exception: pass
             self.changed.emit()
 
     def _rename_collection(self):
@@ -251,16 +254,21 @@ class BacklogBoard(QWidget):
         self.db = db
         self.sections: list[CollectionSection] = []
         self._reload_pending = False
+        self._bus_connected = False
         self._ui()
         self.reload_all()
         self._bus_connect()
 
     def _bus_connect(self):
-        try:
-            BUS.data_changed.disconnect(self._on_bus)
-        except Exception:
-            pass
-        BUS.data_changed.connect(self._on_bus)
+        if getattr(self, "_bus_connected", False):
+            try:
+                BUS.data_changed.disconnect(self._on_bus)
+            except Exception:
+                pass
+            self._bus_connected = False
+        if not self._bus_connected:
+            BUS.data_changed.connect(self._on_bus)
+            self._bus_connected = True
 
     def _on_bus(self, entity, action, ids, fields):
         if entity not in ("products", "collections"):
@@ -345,7 +353,13 @@ class BacklogBoard(QWidget):
 
     def _create_product_in_backlog(self):
         dlg = ProductDialog(self.db)
-        if dlg.exec() == dlg.Accepted:
+        if dlg.exec() == QDialog.Accepted:
+            # thông báo cho tab Sản phẩm
+            code = dlg.ed_code.text().strip()
+            pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
+            if pid:
+                try: BUS.data_changed.emit("products","upsert",[int(pid[0]['id'])],{"code":code})
+                except Exception: pass
             self.reload_all()  # new product stays in backlog
 
     def _backlog_drop(self, _minus1: int, ids: list[int]):
