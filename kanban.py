@@ -60,6 +60,13 @@ class ProductCard(QFrame):
             self.img.setText("No Image")
         self.pb.setValue(int(self.product.progress_pct or 0))
 
+    def set_progress(self, percent: int):
+        try:
+            self.pb.setValue(int(percent))
+            self.product.progress_pct = int(percent)
+        except Exception:
+            pass
+
     def _apply_card_image(self, pm: QPixmap, h: int = 118):
         if pm and not pm.isNull():
             spm = pm.scaledToHeight(h, Qt.SmoothTransformation)
@@ -120,25 +127,52 @@ class _DropArea(QWidget):
         self.on_drop = on_drop
         self.status_code = status_code
         self.setAcceptDrops(True)
+        # overlay viền drop để tránh thay đổi stylesheet gây flicker
+        self._drop_overlay = QFrame(self)
+        self._drop_overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._drop_overlay.hide()
+        self._drop_overlay.setStyleSheet(
+            "QFrame{border:2px dashed #2563eb;border-radius:4px;background:transparent}"
+        )
+
+    def _show_overlay(self, on: bool):
+        if on:
+            r = self.rect().adjusted(2, 2, -2, -2)
+            self._drop_overlay.setGeometry(r)
+            self._drop_overlay.show(); self._drop_overlay.raise_()
+        else:
+            self._drop_overlay.hide()
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasFormat(MIMETYPE):
+            self._show_overlay(True)
             e.setDropAction(Qt.MoveAction); e.accept()
         else:
             e.ignore()
 
     def dragMoveEvent(self, e):
         if e.mimeData().hasFormat(MIMETYPE):
+            self._show_overlay(True)
             e.setDropAction(Qt.MoveAction); e.accept()
         else:
             e.ignore()
+
+    def dragLeaveEvent(self, e):
+        self._show_overlay(False)
+        e.accept()
 
     def dropEvent(self, e):
         if not e.mimeData().hasFormat(MIMETYPE): 
             e.ignore(); return
         pid = int(bytes(e.mimeData().data(MIMETYPE)).decode("utf-8"))
+        self._show_overlay(False)
         e.setDropAction(Qt.MoveAction); e.accept()
         QTimer.singleShot(0, lambda: self.on_drop(pid, self.status_code))
+
+    def resizeEvent(self, ev):
+        if self._drop_overlay.isVisible():
+            self._drop_overlay.setGeometry(self.rect().adjusted(2, 2, -2, -2))
+        super().resizeEvent(ev)
 
 class KanbanColumn(QFrame):
     def __init__(self, status_code: str, title: str, on_drop):
@@ -311,8 +345,37 @@ class KanbanBoard(QWidget):
         self._coll_btns: dict[int, QWidget] = {}
         self._coll_counts: dict[int, int] = {}
         self.columns: Dict[str, KanbanColumn] = {}
+        self._skip_next_reload = False
         self._ui(); self.reload()
         BUS.data_changed.connect(self._on_products_changed)
+
+    # --- progress helpers ---
+    def _fetch_progress(self, ids: list[int]) -> dict[int, int]:
+        if not ids:
+            return {}
+        ph = ",".join("?" for _ in ids)
+        rows = self.db.query(
+            f"SELECT id, COALESCE(progress_pct,0) AS p FROM dbo.v_products_with_progress WHERE id IN ({ph})",
+            ids,
+        )
+        return {int(r["id"]): int(r.get("p") or 0) for r in rows}
+
+    def _apply_progress_map(self, id2p: dict[int, int]):
+        if not id2p:
+            return
+        for col in self.columns.values():
+            lay = col.inner_l
+            for i in range(lay.count()):
+                w = lay.itemAt(i).widget()
+                if isinstance(w, ProductCard) and getattr(w, "product", None):
+                    pid = int(getattr(w.product, "id", 0) or 0)
+                    if pid in id2p:
+                        p = id2p[pid]
+                        if hasattr(w, "set_progress"):
+                            try:
+                                w.set_progress(p)
+                            except Exception:
+                                pass
 
     def _ui(self):
         root = QVBoxLayout(self)
@@ -392,6 +455,10 @@ class KanbanBoard(QWidget):
             self.columns.get(p.status, self.columns[STATUSES[0][0]]).add_card(card)
 
     def _on_products_changed(self, entity, action, ids, fields):
+        if self._skip_next_reload:
+            # Bỏ qua một lần reload do tự ta đã cập nhật UI tại chỗ
+            self._skip_next_reload = False
+            return
         if entity in ("products", "collections"):
             QTimer.singleShot(50, self._refresh_collection_states)
         self._load_collections()
@@ -459,8 +526,73 @@ class KanbanBoard(QWidget):
             m.dataChanged.emit(tl, br, [])
 
     def _handle_drop(self, product_id: int, new_status: str):
+        # 1) Tìm card và cột nguồn
+        src_col = None
+        card_widget = None
+        for code, col in self.columns.items():
+            lay = col.inner_l
+            for i in range(lay.count()):
+                w = lay.itemAt(i).widget()
+                if isinstance(w, ProductCard) and getattr(w, "product", None) and int(w.product.id) == int(product_id):
+                    src_col = col
+                    card_widget = w
+                    break
+            if card_widget:
+                break
+
+        dst_col = self.columns.get(new_status)
+        if not dst_col:
+            QMessageBox.critical(self, "Lỗi", "Không tìm thấy cột đích cho trạng thái mới")
+            return
+
+        if src_col is dst_col:
+            # Không cần di chuyển nếu cùng cột
+            try:
+                self._skip_next_reload = True
+                self.db.set_product_status_by_id(product_id, new_status)
+            except Exception as e:
+                QMessageBox.critical(self, "Lỗi", f"Cập nhật trạng thái thất bại: {e}")
+            return
+
+        # 2) DB: đặt cờ bỏ qua reload 1 nhịp, cập nhật trạng thái
+        self._skip_next_reload = True
         try:
-            self.db.set_product_status_by_id(product_id, new_status)  # DB sẽ emit BUS
-            QTimer.singleShot(0, self.reload)  # refresh Kanban
+            self.db.set_product_status_by_id(product_id, new_status)
         except Exception as e:
+            self._skip_next_reload = False
             QMessageBox.critical(self, "Lỗi", f"Cập nhật trạng thái thất bại: {e}")
+            return
+
+        # 3) UI: di chuyển tại chỗ, tránh chớp (tắt update tạm thời)
+        views = []
+        if src_col: views.append(src_col)
+        if dst_col not in views: views.append(dst_col)
+        for v in views:
+            v.blockSignals(True)
+            v.viewport().setUpdatesEnabled(False) if hasattr(v, "viewport") else None
+
+        try:
+            if card_widget is not None:
+                card_widget.setParent(None)
+                # update model trên card
+                try:
+                    card_widget.product.status = new_status
+                except Exception:
+                    pass
+                dst_col.add_card(card_widget)
+                QTimer.singleShot(0, dst_col.reflow)
+        finally:
+            for v in views:
+                if hasattr(v, "viewport"):
+                    v.viewport().setUpdatesEnabled(True)
+                v.blockSignals(False)
+
+        # 4) Cập nhật badge/đếm bộ sưu tập nhẹ nhàng
+        QTimer.singleShot(50, self._refresh_collection_states)
+
+        # 5) Cập nhật tiến độ ngay, không reload
+        try:
+            id2p = self._fetch_progress([int(product_id)])
+            self._apply_progress_map(id2p)
+        except Exception:
+            pass

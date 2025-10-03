@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 from typing import Optional, Callable
 
-from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer
+from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer, QSignalBlocker
 from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
@@ -36,14 +36,40 @@ class ProductList(QListWidget):
         # Let Qt detect drag gestures, but we will handle drop ourselves (no super().dropEvent)
         self.setDragDropMode(QAbstractItemView.DragDrop)
 
-        # Style baseline
-        self.setStyleSheet("")
+        # Style baseline and smoother scrolling
+        self.setUniformItemSizes(True)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setAutoScroll(True)
+        self.setAutoScrollMargin(36)
+        # Do NOT set WA_OpaquePaintEvent to avoid stale frame when switching tabs
 
-    # Highlight target list when dragging over
-    def _hl(self, on: bool):
+        # Solid background to prevent transparency artifacts
         self.setStyleSheet(
-            "QListWidget { border: 2px dashed #4a90e2; background: #f8fbff; }" if on else ""
+            """
+            QListWidget {
+                background: #ffffff;
+                border: none;
+                outline: none;
+            }
+            QListWidget::item {
+                background: white;
+                border: 1px solid #dfe1e6;
+                border-radius: 3px;
+                padding: 8px 12px;
+                margin: 2px 0px;
+            }
+            QListWidget::item:hover { background: #f4f5f7; border-color: #c1c7d0; }
+            QListWidget::item:selected { background: #deebff; border-color: #4c9aff; color: #172b4d; }
+            """
         )
+        self.setAutoFillBackground(True)
+        pal = self.viewport().palette()
+        pal.setColor(QPalette.Base, Qt.white)
+        self.viewport().setPalette(pal)
+
+    # No stylesheet toggling during drag to avoid flicker
+    def _hl(self, on: bool):
+        pass
 
     def dragEnterEvent(self, e): self._hl(True);  e.acceptProposedAction()
     def dragMoveEvent(self, e):  self._hl(True);  e.acceptProposedAction()
@@ -92,9 +118,72 @@ class ProductList(QListWidget):
         ids = [int(x) for x in ids_text.split(",") if x.strip().isdigit()]
         if not ids:
             e.ignore(); return
+
+        pos: QPoint = e.position().toPoint() if hasattr(e, "position") else e.pos()
+        target_row = self.indexAt(pos).row()
+        if target_row < 0: target_row = self.count()
+
+        # 1) cập nhật DB như hiện tại (emit signal) và yêu cầu bỏ qua reload kế tiếp
         target = self.collection_id if self.collection_id is not None else -1
+        wnd = self.window()
+        if hasattr(wnd, "_skip_next_reload"):
+            try:
+                wnd._skip_next_reload = True
+            except Exception:
+                pass
         self.moved_into.emit(target, ids)
-        e.acceptProposedAction(); self.title_cb(); return  # do NOT call super()
+
+        # 2) UI: DI CHUYỂN CHÍNH ITEM, KHÔNG CLONE, KHÔNG NHẢY MÀN HÌNH
+        views = [self]
+        if isinstance(src, ProductList) and src is not self:
+            views.append(src)
+
+        dst_sb = self.verticalScrollBar(); dst_val = dst_sb.value()
+        src_sb = src.verticalScrollBar() if isinstance(src, ProductList) else None
+        src_val = src_sb.value() if src_sb else None
+
+        for v in views:
+            v.blockSignals(True)
+            v.viewport().setUpdatesEnabled(False)
+            v.setAutoScroll(False)
+
+        try:
+            sel_rows = []
+            if isinstance(src, ProductList) and src is not self:
+                for it in src.selectedItems():
+                    pid = int(it.data(Qt.UserRole) or 0)
+                    if pid in ids:
+                        sel_rows.append((src.row(it), it))
+                sel_rows.sort()
+
+                for _, it in reversed(sel_rows):
+                    src.takeItem(src.row(it))
+
+                insert_at = target_row
+                for _, it in sel_rows:
+                    self.insertItem(insert_at, it)
+                    insert_at += 1
+        finally:
+            for v in views:
+                v.viewport().setUpdatesEnabled(True)
+                v.blockSignals(False)
+                v.setAutoScroll(True)
+            # khôi phục vị trí cuộn
+            dst_sb.setValue(dst_val)
+            if src_sb is not None:
+                src_sb.setValue(src_val)
+
+        # cập nhật badge tiêu đề cho cả hai cột
+        self.title_cb()
+        if isinstance(src, ProductList) and hasattr(src, "title_cb"):
+            src.title_cb()
+
+        e.acceptProposedAction(); return
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        # Force repaint to clear any stale imagery when switching tabs
+        self.viewport().update()
 
 
 # ---------- One collection section ----------
@@ -153,7 +242,14 @@ class CollectionSection(QWidget):
         btn_create = QPushButton("+ Tạo sản phẩm"); btn_create.clicked.connect(self._create_product)
         btn_del = QPushButton("Xóa bộ sưu tập"); btn_del.clicked.connect(self._delete_collection)
         self.btn_delete = btn_del
-        ftr.addWidget(btn_create); ftr.addStretch(1); ftr.addWidget(btn_del)
+        ftr.addWidget(btn_create); ftr.addStretch(1)
+        # Ẩn nút xóa ở footer, giữ action trong menu
+        try:
+            self.btn_delete.hide()
+            self.btn_delete.setParent(None)
+            self.btn_delete.deleteLater()
+        except Exception:
+            pass
         root.addLayout(ftr)
 
         self.reload()
@@ -195,7 +291,8 @@ class CollectionSection(QWidget):
             self.db.reorder_collection(int(coll_id), ordered_ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-        self.changed.emit()
+        # chỉ cập nhật tiêu đề, không reload toàn bộ
+        self._refresh_title()
 
     def _moved_into(self, target_coll_id_or_minus1: int, ids: list[int]):
         try:
@@ -206,7 +303,8 @@ class CollectionSection(QWidget):
                 self.db.assign_products_to_collection(target, ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-        self.changed.emit()
+        # chỉ cập nhật tiêu đề, không reload toàn bộ
+        self._refresh_title()
 
     def _create_product(self):
         dlg = ProductDialog(self.db)
@@ -255,6 +353,7 @@ class BacklogBoard(QWidget):
         self.sections: list[CollectionSection] = []
         self._reload_pending = False
         self._bus_connected = False
+        self._skip_next_reload = False
         self._ui()
         self.reload_all()
         self._bus_connect()
@@ -272,6 +371,9 @@ class BacklogBoard(QWidget):
 
     def _on_bus(self, entity, action, ids, fields):
         if entity not in ("products", "collections"):
+            return
+        if getattr(self, "_skip_next_reload", False):
+            self._skip_next_reload = False
             return
         if self._reload_pending:
             return
@@ -320,7 +422,9 @@ class BacklogBoard(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self._scroll_body = QWidget(self.scroll)
+        self._scroll_body = QWidget(objectName="ScrollBody")
+        self._scroll_body.setStyleSheet("#ScrollBody { background: #fafbfc; }")
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.scroll_lay = QVBoxLayout(self._scroll_body)
         self.scroll_lay.setAlignment(Qt.AlignTop)
         self.scroll.setWidget(self._scroll_body)
@@ -367,7 +471,8 @@ class BacklogBoard(QWidget):
             self.db.remove_products_from_collection(ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-        self.reload_all()
+        # chỉ cập nhật badge backlog, không reload toàn bộ
+        self._update_backlog_title()
 
     def _create_collection_from_backlog(self):
         from PySide6.QtWidgets import QInputDialog

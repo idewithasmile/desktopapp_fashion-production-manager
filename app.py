@@ -1,7 +1,8 @@
-import sys
+import sys, ctypes, os
+from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, QInputDialog, QSizePolicy)
-from PySide6.QtGui import QFont, QAction
+from PySide6.QtGui import QFont, QAction, QIcon, QGuiApplication
 from common import PREFS, apply_theme, BUS
 from settings import build_connection_string, get_theme
 from db import DatabaseManager
@@ -19,6 +20,10 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.db = None
+        try:
+            self.setWindowIcon(QIcon(asset_path("icon.png")))
+        except Exception:
+            pass
         self._ui(); self._connect_db(); self._tabs(); self._add_settings_menu();
         PREFS.changed.connect(self._on_pref_changed)
         BUS.data_changed.connect(self._on_data_changed)
@@ -235,7 +240,24 @@ def _norm_theme(val):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    # DPI + app icon
+    try:
+        QGuiApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "icon.png")))
+    except Exception:
+        pass
+    # Windows taskbar grouping + proper icon
+    if sys.platform.startswith("win"):
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VN.FashionPM")
+        except Exception:
+            pass
     app.setStyle("Fusion")
     apply_theme(app, PREFS.get("theme"))  # đã chuẩn hoá tại Prefs.get
     w = MainWindow(); w.show()
     sys.exit(app.exec())
+
+# Helper to resolve asset path (supports PyInstaller)
+def asset_path(name: str) -> str:
+    base = getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)
+    return str(Path(base) / name)
