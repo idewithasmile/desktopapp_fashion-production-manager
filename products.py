@@ -4,9 +4,10 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
     QDoubleSpinBox, QInputDialog, QMenu, QHeaderView, QTabWidget, QTextEdit, QDateEdit, QStackedLayout,
-    QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout
+    QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout, QSizePolicy, QAbstractScrollArea
 )
-from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader
+from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader, QPalette
+from PySide6.QtWidgets import QHeaderView
 from PySide6.QtCore import QBuffer, QByteArray
 from db import DatabaseManager
 from models import ProductInfo
@@ -906,26 +907,6 @@ class ProductFormDialog(QDialog):
         root.setContentsMargins(14, 14, 14, 12)
         root.setSpacing(10)
 
-        # ---- MENU trên cùng, sát góc trái
-        menubar = QHBoxLayout()
-        menubar.setContentsMargins(0, 0, 0, 0); menubar.setSpacing(6)
-
-        def tb(text, icon_std=None, slot=None):
-            b = QToolButton(self); b.setText(text); b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            if icon_std is not None:
-                b.setIcon(self.style().standardIcon(icon_std))
-            if slot: b.clicked.connect(slot)
-            return b
-        self.btn_save   = tb("Lưu",   QStyle.SP_DialogSaveButton, self._on_save_clicked)
-        self.btn_addimg = tb("Thêm ảnh", QStyle.SP_DialogOpenButton, getattr(self, "_add_img", None))
-        self.btn_setpri = tb("Đặt ảnh chính", QStyle.SP_ArrowUp, getattr(self, "_set_primary_image", None))
-        self.btn_delimg = tb("Xóa ảnh", QStyle.SP_TrashIcon, getattr(self, "_remove_selected_image", None))
-        self.btn_bom    = tb("Mở BOM chi tiết", QStyle.SP_FileDialogDetailedView, getattr(self, "_open_bom_widget", None))
-
-        for b in (self.btn_save, self.btn_addimg, self.btn_setpri, self.btn_delimg, self.btn_bom):
-            if b is not None: menubar.addWidget(b)
-        menubar.addStretch(1)
-        root.addLayout(menubar)
 
         # ---- VÙNG NỘI DUNG: form trái (3/4) + ô ảnh phải (1/4)
         content = QGridLayout(); content.setHorizontalSpacing(12); content.setVerticalSpacing(10)
@@ -956,7 +937,7 @@ class ProductFormDialog(QDialog):
         lf.addWidget(gb_basic)
 
         # Liên kết thực thể sẵn có: Vải chính (BOM active)
-        gb_rel = QGroupBox("Liên quan"); fl = QFormLayout(gb_rel)
+        gb_rel = QGroupBox(" "); fl = QFormLayout(gb_rel)
         self.cb_main_fabric = QComboBox(self)
         self.lbl_fabric_sup = QLabel("")  # hiển thị NCC từ view v_product_main_fabric nếu có
         fl.addRow("Vải chính:", self.cb_main_fabric)
@@ -968,7 +949,7 @@ class ProductFormDialog(QDialog):
         # Ô ảnh phải, trên cùng
         right_card = QFrame(); right_card.setObjectName("RightCard")
         right_card.setStyleSheet("QFrame#RightCard{background:#fff;border:1px solid #e5e7eb;border-radius:8px;}")
-        right_card.setMinimumWidth(320); right_card.setMaximumWidth(380)
+        right_card.setMinimumWidth(320); right_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         rv = QVBoxLayout(right_card); rv.setContentsMargins(12, 12, 12, 12); rv.setSpacing(8)
         self.img_preview = QLabel("Chưa có ảnh"); self.img_preview.setAlignment(Qt.AlignCenter)
         self.img_preview.setFixedHeight(240)
@@ -994,6 +975,33 @@ class ProductFormDialog(QDialog):
             lst.currentItemChanged.connect(lambda *_: self._refresh_primary_preview(from_selection=True))
 
         QTimer.singleShot(0, self._refresh_primary_preview)
+        self._expand_tabs()
+
+        # tabs mở rộng tối đa
+        self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        # mỗi tab phải có layout riêng và margin = 0
+        def _ensure_tab_layout(tab_widget, child):
+            if tab_widget is None or child is None: return
+            lay = QVBoxLayout(tab_widget)
+            lay.setContentsMargins(0,0,0,0)
+            lay.setSpacing(6)
+            child.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            lay.addWidget(child)
+
+        # các tab đã khai báo trước đó:
+        _ensure_tab_layout(getattr(self, "tab_over", None), getattr(self, "tab_over_tbl", None))
+        _ensure_tab_layout(getattr(self, "tab_img",  None), getattr(self, "lst_img", None))
+        _ensure_tab_layout(getattr(self, "tab_bom",  None), getattr(self, "tbl_bom", None))
+        _ensure_tab_layout(getattr(self, "tab_inv",  None), getattr(self, "tbl_inv", None))
+        _ensure_tab_layout(getattr(self, "tab_wo",   None), getattr(self, "tbl_wo", None))
+
+        # ưu tiên tabs chiếm không gian, footer vừa đủ
+        # thứ tự: 0=header grid (form+ảnh), 1=tabs, 2=footer
+        root = self.layout()
+        root.setStretch(0, 0)
+        root.setStretch(1, 1)
+        root.setStretch(2, 0)
 
     def _load(self):
         # Tạo các widget form nếu chưa có
@@ -1024,7 +1032,7 @@ class ProductFormDialog(QDialog):
             self.tabs.addTab(self.tab_over, "Tổng quan")
             
             # Tab 3: Hình ảnh
-            w2 = QWidget(); v2 = QVBoxLayout(w2)
+            w2 = QWidget(); self.tab_img = w2; v2 = QVBoxLayout(w2)
             self.lst_img = QListWidget(); self.lst_img.setViewMode(QListWidget.IconMode); self.lst_img.setIconSize(QSize(160,160))
             hb = QHBoxLayout(); self.btn_add_img=QPushButton("Thêm ảnh"); self.btn_del_img=QPushButton("Xóa"); self.btn_primary=QPushButton("Đặt ảnh chính")
             hb.addWidget(self.btn_add_img); hb.addWidget(self.btn_del_img); hb.addWidget(self.btn_primary)
@@ -1047,13 +1055,7 @@ class ProductFormDialog(QDialog):
             self.tbl_wo.setHorizontalHeaderLabels(["WO","Trạng thái","SL KH","Bắt đầu","Kết thúc","Xưởng"])
             self.tabs.addTab(self.tab_wo, "Lệnh SX")
             
-            # Tab 7: BOM đầy đủ
-            try:
-                from bom import BOMWidget
-                self.bom = BOMWidget(self.db, parent=self)
-            except Exception:
-                self.bom = QLabel("BOMWidget chưa khả dụng")
-            self.tabs.addTab(self.bom, "BOM đầy đủ")
+            # (Loại bỏ BOMWidget để không phụ thuộc)
             
             # Tab 8: Lịch sử
             self.audit = QTextEdit(); self.audit.setReadOnly(True)
@@ -1158,6 +1160,9 @@ class ProductFormDialog(QDialog):
         except Exception:
             self.audit.setPlainText("")
 
+        self._fit_tabs()
+        self._expand_tabs()
+
     def _set_combo_by_value(self, cmb: QComboBox, val):
         for i in range(cmb.count()):
             if cmb.itemData(i)==val:
@@ -1236,10 +1241,97 @@ class ProductFormDialog(QDialog):
         else:
             self.img_preview.setPixmap(pm.scaled(self.img_preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
+    def _expand_tabs(self):
+        # Tab widget tự giãn
+        if hasattr(self, "tabs"):
+            self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            self.tabs.setContentsMargins(0, 0, 0, 0)
+
+        def fit(tab_w, child):
+            if not tab_w or not child: return
+            # ép parent đúng tab để layout điều khiển kích thước
+            child.setParent(tab_w)
+            lay = tab_w.layout() or QVBoxLayout(tab_w)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(0)
+            child.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            child.setMinimumSize(0, 0)
+            if getattr(child, "setSizeAdjustPolicy", None):
+                child.setSizeAdjustPolicy(QAbstractScrollArea.AdjustIgnored)
+            if isinstance(child, QTableWidget):
+                try:
+                    child.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+                    child.verticalHeader().setVisible(False)
+                except Exception:
+                    pass
+            if child.parent() is tab_w and child not in [lay.itemAt(i).widget() for i in range(lay.count())]:
+                lay.addWidget(child, 1)
+
+        fit(getattr(self, "tab_over", None), getattr(self, "tab_over_tbl", None))
+        fit(getattr(self, "tab_img",  None), getattr(self, "lst_img",      None))
+        fit(getattr(self, "tab_bom",  None), getattr(self, "tbl_bom",      None))
+        fit(getattr(self, "tab_inv",  None), getattr(self, "tbl_inv",      None))
+        fit(getattr(self, "tab_wo",   None), getattr(self, "tbl_wo",       None))
+
+        # tabs chiếm toàn bộ phần còn lại của dialog
+        root = self.layout()
+        if root and hasattr(self, "tabs"):
+            for i in range(root.count()):
+                root.setStretch(i, 0)
+            for i in range(root.count()):
+                w = root.itemAt(i).widget()
+                if w is self.tabs:
+                    root.setStretch(i, 1)
+                    break
+
+    def _ensure_tab(self, tab_w, child):
+        if not tab_w or not child: return
+        lay = tab_w.layout() or QVBoxLayout(tab_w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        child.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        child.setMinimumSize(0, 0)
+        if child.parent() is not tab_w:
+            lay.addWidget(child)
+
+    def _fit_tabs(self):
+        # nền trắng toàn dialog
+        self.setAutoFillBackground(True)
+        pal = self.palette(); pal.setColor(QPalette.Window, Qt.white); self.setPalette(pal)
+
+        # tab widget giãn tối đa
+        if hasattr(self, "tabs"):
+            self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            self.tabs.setMinimumSize(0, 0)
+
+        # phần tabs chiếm toàn bộ không gian còn lại
+        root = self.layout()
+        if root and hasattr(self, "tabs"):
+            for i in range(root.count()):
+                root.setStretch(i, 0)
+            for i in range(root.count()):
+                w = root.itemAt(i).widget()
+                if w is self.tabs:
+                    root.setStretch(i, 1)
+                    break
+
+        # mỗi tab con full-size
+        self._ensure_tab(getattr(self, "tab_over", None), getattr(self, "tab_over_tbl", None))
+        self._ensure_tab(getattr(self, "tab_img",  None), getattr(self, "lst_img",      None))
+        self._ensure_tab(getattr(self, "tab_bom",  None), getattr(self, "tbl_bom",      None))
+        self._ensure_tab(getattr(self, "tab_inv",  None), getattr(self, "tbl_inv",      None))
+        self._ensure_tab(getattr(self, "tab_wo",   None), getattr(self, "tbl_wo",       None))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._fit_tabs()
+        self._expand_tabs()
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
         # scale lại preview cho nét khi đổi kích thước
         self._refresh_primary_preview()
+        self._fit_tabs()
 
     def _open_bom_widget(self):
         try:
