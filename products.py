@@ -11,9 +11,76 @@ from PySide6.QtWidgets import QHeaderView
 from PySide6.QtCore import QBuffer, QByteArray
 from db import DatabaseManager
 from models import ProductInfo
-from common import STATUSES, PREFS, BUS, STATUS_COLORS, scale_into_box, pm_from_blob_safe
+from common import STATUSES, PREFS, BUS, STATUS_COLORS as _STATUS_COLORS_BASE, scale_into_box, pm_from_blob_safe
 from mimetypes import guess_type
 import io, unicodedata, os
+
+# Item tiến độ để sort theo số, không dùng setSortRole
+class ProgItem(QTableWidgetItem):
+    def __init__(self, v: int | float | None):
+        v = 0 if v is None else int(v)
+        super().__init__(f"{v}%")
+        self.setData(Qt.UserRole, v)
+        self.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    def __lt__(self, other):
+        try:
+            return int(self.data(Qt.UserRole) or 0) < int(other.data(Qt.UserRole) or 0)
+        except Exception:
+            return super().__lt__(other)
+
+# dịch trạng thái giống Kanban
+try:
+    from kanban import STATUS_LABELS_VI as _KANBAN_STATUS_VI  # nếu có
+except Exception:
+    _KANBAN_STATUS_VI = {}
+
+_STATUS_VI_FALLBACK = {
+    "IDEA":"Ý tưởng","DESIGN":"Thiết kế","PATTERN":"Ra rập","SAMPLE":"May mẫu",
+    "APPROVED":"Duyệt mẫu","CUTTING":"Cắt","SEWING":"May","FINISHING":"Hoàn thiện",
+    "PACKING":"Đóng gói","DONE":"Hoàn tất","CANCELLED":"Hủy"
+}
+def _status_vi(s: str) -> str:
+    return _KANBAN_STATUS_VI.get(str(s), _STATUS_VI_FALLBACK.get(str(s), str(s)))
+
+# Mã trạng thái chuẩn theo DB -> Nhãn tiếng Việt (chuẩn 10 giá trị)
+STATUS_VI = {
+    "REJECTED":           "Không được duyệt",
+    "IDEATION":           "Ý tưởng",
+    "APPROVED":           "Được duyệt",
+    "PATTERN_MAKING":     "Đang lên rập",
+    "SAMPLE_SEWING":      "Đang may mẫu",
+    "COUNTER_SAMPLE":     "May mẫu đối",
+    "WAITING_PRODUCTION": "Chờ sản xuất",
+    "MANUFACTURING":      "Đang sản xuất",
+    "ON_SALE":            "Đang kinh doanh",
+    "DISCONTINUED":       "Ngưng kinh doanh",
+}
+STATUS_VI_TO_CODE = {v: k for k, v in STATUS_VI.items()}
+
+# màu theo MÃ (giữ màu cũ nếu đã có, chỉ chắc khóa là mã chuẩn)
+STATUS_COLORS = {
+    "REJECTED":"#e57373","IDEATION":"#90caf9","APPROVED":"#64b5f6",
+    "PATTERN_MAKING":"#ffb74d","SAMPLE_SEWING":"#ffd54f","COUNTER_SAMPLE":"#ffe082",
+    "WAITING_PRODUCTION":"#a1887f","MANUFACTURING":"#81c784",
+    "ON_SALE":"#4db6ac","DISCONTINUED":"#b0bec5",
+}
+# fallback to previous colors if missing any keys
+for _k, _v in _STATUS_COLORS_BASE.items():
+    STATUS_COLORS.setdefault(_k, _v)
+
+VI_TO_CODE = {v: k for k, v in STATUS_VI.items()}
+
+def normalize_status(v: str) -> tuple[str, str]:
+    """Trả về (code, label_vi). Chấp nhận cả mã EN, nhãn VI, hoặc biến thể."""
+    s = (v or "").strip()
+    if s in STATUS_VI:
+        return s, STATUS_VI[s]
+    if s in VI_TO_CODE:
+        c = VI_TO_CODE[s]; return c, STATUS_VI[c]
+    k = s.upper().replace(" ", "_")
+    if k in STATUS_VI:
+        return k, STATUS_VI[k]
+    return s, s
 
 def _pm_from_blob(blob) -> QPixmap:
     return pm_from_blob_safe(blob)
@@ -231,6 +298,16 @@ class ProductDialog(QDialog):
 
         self.accept()
 
+    def accept(self):
+        code = self.ed_code.text().strip()
+        if not code:
+            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã sản phẩm bắt buộc.")
+            return
+        if self.db.product_code_exists(code):
+            QMessageBox.warning(self, "Trùng mã", f"Mã sản phẩm '{code}' đã tồn tại. Vui lòng chọn mã khác.")
+            return
+        super().accept()
+
 class ProductListWidget(QWidget):
     PROGRESS_COL = 9
     def __init__(self, db: DatabaseManager):
@@ -440,13 +517,24 @@ class ProductsManagementWidget(QWidget):
         self.stack.currentChanged.connect(lambda _: self.reflow())
         self._bus_connect()
         self.tbl.itemDoubleClicked.connect(self._on_table_dbl)
+        # Sorting: header double-click with numeric handling for progress
+        try:
+            self.PROG_COL = self._col_keys.index("progress")
+        except Exception:
+            self.PROG_COL = 5
+        self._sort_state = {}
+        hdr = self.tbl.horizontalHeader()
+        hdr.sectionClicked.connect(self._on_header_click)
+        self.tbl.setSortingEnabled(True)
 
     def _ui(self):
         root = QVBoxLayout(self)
         # Filters
         f = QHBoxLayout()
         self.txt_kw = QLineEdit(); self.txt_kw.setPlaceholderText("Tìm mã / tên / SKU")
-        self.cmb_status = QComboBox(); self.cmb_status.addItem("Tất cả", "")
+        self.cmb_status = QComboBox(); self.cmb_status.addItem("Tất cả", None)
+        for code, vi in STATUS_VI.items():
+            self.cmb_status.addItem(vi, code)
         self.cmb_coll = QComboBox(); self.cmb_coll.addItem("Collection: Tất cả", "")
         self.cmb_sprint = QComboBox(); self.cmb_sprint.addItem("Sprint: Tất cả", "")
         self.sp_min = QSpinBox(); self.sp_min.setRange(0,100); self.sp_min.setPrefix("Tiến độ ≥ "); self.sp_min.setValue(0)
@@ -515,11 +603,28 @@ class ProductsManagementWidget(QWidget):
         # TỰ ĐỘNG LỌC khi thay đổi bất cứ điều kiện nào
         self._setup_auto_filter()
 
+    def _on_header_click(self, col: int):
+        order = self._sort_state.get(col, Qt.DescendingOrder if col == self.PROG_COL else Qt.AscendingOrder)
+        self.tbl.sortItems(col, order)
+        self._sort_state[col] = Qt.AscendingOrder if order == Qt.DescendingOrder else Qt.DescendingOrder
+
+    def _sort_key(self, s: str) -> str:
+        # số -> padding để sort đúng số học; ngày ISO -> giữ nguyên; còn lại -> chữ thường
+        ss = s.strip()
+        try:
+            f = float(ss.replace(",", ""))
+            return f"{f:020.6f}"
+        except Exception:
+            pass
+        if len(ss) >= 10 and len(ss) > 7 and ss[4:5] == '-' and ss[7:8] == '-':
+            return ss
+        return ss.lower()
+
     def reload_filters(self):
         self.cmb_status.blockSignals(True)
-        self.cmb_status.clear(); self.cmb_status.addItem("Tất cả","")
-        for r in self.db.list_status():
-            self.cmb_status.addItem(r["name"], r["code"])
+        self.cmb_status.clear(); self.cmb_status.addItem("Tất cả", None)
+        for code, vi in STATUS_VI.items():
+            self.cmb_status.addItem(vi, code)
         self.cmb_status.blockSignals(False)
         self.cmb_coll.blockSignals(True)
         self.cmb_coll.clear(); self.cmb_coll.addItem("Collection: Tất cả","")
@@ -580,21 +685,39 @@ class ProductsManagementWidget(QWidget):
             self.tbl.setItem(row, 0, it0)
 
             # Các cột còn lại theo _col_keys
+            # Chuẩn bị chỉ số cột để xử lý riêng trạng thái/tiến độ
+            def _col_index(key: str) -> int:
+                try: return self._col_keys.index(key)
+                except ValueError: return -1
+            self.COL_STATUS_INDEX   = _col_index("status")
+            self.COL_PROGRESS_INDEX = _col_index("progress")
+
             for c, key in enumerate(self._col_keys[1:], start=1):
                 val = r.get(key) if key else ""
                 if key in ("created_at","updated_at") and val:
                     val = str(val)[:19]
-                if key in ("progress",) and val is not None:
-                    try: val = int(val)
-                    except Exception: pass
+
+                # Ô trạng thái: hiển thị tiếng Việt, màu theo mã gốc
+                if key == "status":
+                    from PySide6.QtGui import QColor
+                    st_code, st_label = normalize_status(r.get("status"))
+                    it_st = QTableWidgetItem(st_label)
+                    it_st.setData(Qt.UserRole, st_code)
+                    it_st.setBackground(QColor(STATUS_COLORS.get(st_code, "#cccccc")))
+                    self.tbl.setItem(row, c, it_st)
+                    continue
+
+                # Ô tiến độ: số, đặt dữ liệu số để sort đúng
+                if key == "progress":
+                    PROG_COL = self._col_keys.index("progress")
+                    v = r.get("progress")
+                    self.tbl.setItem(row, PROG_COL, ProgItem(v))
+                    continue
+
                 it = QTableWidgetItem("" if val is None else str(val))
                 # lưu id ở cột Mã để tiện thao tác
                 if c == 1:
                     it.setData(Qt.UserRole, int(r["id"]))
-                # tô nền theo trạng thái
-                if key == "status":
-                    from PySide6.QtGui import QColor
-                    it.setBackground(QColor(STATUS_COLORS.get(str(val), "#cccccc")))
                 self.tbl.setItem(row, c, it)
 
         QTimer.singleShot(0, self.reflow)
@@ -614,7 +737,7 @@ class ProductsManagementWidget(QWidget):
                 pm = pm_from_blob_safe(blob)
             item.setIcon(QIcon(scale_into_box(pm, QSize(160,160))))
             item.setText(f"{r['product_code']}\n{r.get('product_name','')}")
-            item.setToolTip(f"SKU: {r.get('sku','')} | {r.get('status','')}")
+            item.setToolTip(f"SKU: {r.get('sku','')} | {STATUS_VI.get(r.get('status') or '', r.get('status') or '')}")
             item.setData(Qt.UserRole, int(r["id"]))
             self.grid.addItem(item)
         QTimer.singleShot(0, self.reflow)
@@ -1212,6 +1335,10 @@ class ProductFormDialog(QDialog):
         self._load()
 
     def _on_save_clicked(self):
+        code = self.ed_code.text().strip()
+        if self.db.product_code_exists(code, exclude_id=self.pid):
+            QMessageBox.warning(self, "Trùng mã", f"Mã sản phẩm '{code}' đã tồn tại. Vui lòng đổi mã khác.")
+            return
         # gọi hàm save hiện có nếu tồn tại, rồi đóng dialog
         for fn in ("save", "_save", "_do_save", "on_save"):
             f = getattr(self, fn, None)

@@ -54,6 +54,19 @@ class DatabaseManager:
         rows = self.query("SELECT id FROM dbo.products WHERE product_code=?", [code])
         return int(rows[0]["id"]) if rows else None
 
+    def product_code_exists(self, code: str, exclude_id: int | None = None) -> bool:
+        code = (code or "").strip()
+        if not code:
+            return False
+        if exclude_id is None:
+            rows = self.query("SELECT 1 FROM dbo.products WHERE product_code = ?", [code])
+        else:
+            rows = self.query(
+                "SELECT 1 FROM dbo.products WHERE product_code = ? AND id <> ?",
+                [code, int(exclude_id)],
+            )
+        return bool(rows)
+
     def collection_create(self, code: str, name: str) -> None:
         code = (code or "").strip().upper()
         name = (name or "").strip()

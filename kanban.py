@@ -1,14 +1,15 @@
 from typing import Dict, List
 from PySide6.QtCore import Qt, QMimeData, QTimer, QPoint, QSize
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy, QComboBox
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy, QComboBox, QGraphicsOpacityEffect, QStyledItemDelegate
 )
-from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor
+from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor, QBrush, QStandardItemModel, QStandardItem, QPalette
 from models import ProductInfo
 from common import STATUSES, STATUS_BG, PREFS, BUS, scale_into_box, pm_from_blob_safe
 from db import DatabaseManager
 
 MIMETYPE = "application/x-product-id"
+EMPTY_ROLE = Qt.UserRole + 50
 
 HOLD_MS = 300  # thời gian nhấn giữ (ms)
 
@@ -100,6 +101,18 @@ class ProductCard(QFrame):
         if isinstance(pm, QPixmap) and not pm.isNull():
             self._apply_card_image(pm, 118)
         super().resizeEvent(e)
+
+class DimIfEmptyDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        is_empty = bool(index.data(EMPTY_ROLE))
+        if is_empty or not (index.flags() & Qt.ItemIsEnabled):
+            opt = option
+            pal = QPalette(opt.palette)
+            pal.setColor(QPalette.Text, QColor("#9aa0a6"))
+            opt.palette = pal
+            super().paint(painter, opt, index)
+            return
+        super().paint(painter, option, index)
 
 class _DropArea(QWidget):
     def __init__(self, on_drop, status_code, parent=None):
@@ -295,6 +308,8 @@ class KanbanBoard(QWidget):
     def __init__(self, db: DatabaseManager):
         super().__init__()
         self.db = db
+        self._coll_btns: dict[int, QWidget] = {}
+        self._coll_counts: dict[int, int] = {}
         self.columns: Dict[str, KanbanColumn] = {}
         self._ui(); self.reload()
         BUS.data_changed.connect(self._on_products_changed)
@@ -303,8 +318,16 @@ class KanbanBoard(QWidget):
         root = QVBoxLayout(self)
         tools = QHBoxLayout()
         self.cb_coll = QComboBox()
-        self.cb_coll.addItem("Tất cả bộ sưu tập", None)
-        self.cb_coll.currentIndexChanged.connect(self.reload)
+        self._coll_model = QStandardItemModel(self.cb_coll)
+        self.cb_coll.setModel(self._coll_model)
+        self.cb_coll.setModelColumn(0)
+        # Delegate to dim empty rows
+        self.cb_coll.view().setItemDelegate(DimIfEmptyDelegate(self))
+        it_all = QStandardItem("Tất cả bộ sưu tập")
+        it_all.setData(None, Qt.UserRole)
+        self._coll_model.appendRow(it_all)
+        self._last_valid_coll_id = None
+        self.cb_coll.currentIndexChanged.connect(self._on_coll_changed)
         btn_refresh = QPushButton("Làm mới"); btn_refresh.clicked.connect(self.reload)
         tools.addWidget(QLabel("Bộ sưu tập:")); tools.addWidget(self.cb_coll)
         tools.addStretch(1); tools.addWidget(btn_refresh)
@@ -318,19 +341,30 @@ class KanbanBoard(QWidget):
             self.columns[code] = col
             self.row.addWidget(col, 1)
         self._load_collections()
+        self._refresh_collection_states()
 
     def _load_collections(self):
         cur = self.cb_coll.currentData()
         self.cb_coll.blockSignals(True)
-        self.cb_coll.clear(); self.cb_coll.addItem("Tất cả bộ sưu tập", None)
+        self._coll_model.clear()
+        it_all = QStandardItem("Tất cả bộ sưu tập")
+        it_all.setData(None, Qt.UserRole)
+        self._coll_model.appendRow(it_all)
         for c in self.db.get_collections():
-            self.cb_coll.addItem(f"{c['code']} — {c['name']}", c['id'])
+            it = QStandardItem(f"{c['code']} — {c['name']}")
+            it.setData(int(c['id']), Qt.UserRole)
+            self._coll_model.appendRow(it)
         # khôi phục lựa chọn cũ nếu có
         if cur is not None:
             for i in range(self.cb_coll.count()):
                 if self.cb_coll.itemData(i) == cur:
                     self.cb_coll.setCurrentIndex(i); break
         self.cb_coll.blockSignals(False)
+        self._refresh_collection_states()
+        # ensure last valid selection is remembered
+        sel = self.cb_coll.currentData()
+        if sel is not None and self._coll_counts.get(int(sel), 0) > 0:
+            self._last_valid_coll_id = int(sel)
 
     def reload(self):
         for col in self.columns.values():
@@ -358,8 +392,71 @@ class KanbanBoard(QWidget):
             self.columns.get(p.status, self.columns[STATUSES[0][0]]).add_card(card)
 
     def _on_products_changed(self, entity, action, ids, fields):
+        if entity in ("products", "collections"):
+            QTimer.singleShot(50, self._refresh_collection_states)
         self._load_collections()
         self.reload()
+
+    def _on_coll_changed(self, idx: int):
+        cid = self.cb_coll.itemData(idx)
+        # allow 'All' selection
+        if cid is None:
+            self._last_valid_coll_id = None
+            self.reload(); return
+        n = self._coll_counts.get(int(cid), 0)
+        if n == 0:
+            # revert to last valid or 'All'
+            target = None if self._last_valid_coll_id is None else self._last_valid_coll_id
+            self.cb_coll.blockSignals(True)
+            if target is None:
+                self.cb_coll.setCurrentIndex(0)
+            else:
+                for i in range(self.cb_coll.count()):
+                    if self.cb_coll.itemData(i) == target:
+                        self.cb_coll.setCurrentIndex(i); break
+            self.cb_coll.blockSignals(False)
+            return
+        # valid selection
+        self._last_valid_coll_id = int(cid)
+        self.reload()
+
+    def _refresh_collection_states(self):
+        # lấy số sản phẩm/collection
+        rows = self.db.query(
+            """
+        SELECT c.id, COUNT(p.id) AS n
+        FROM dbo.collections c
+        LEFT JOIN dbo.products p ON p.collection_id = c.id
+        GROUP BY c.id
+            """
+        )
+        self._coll_counts = {int(r["id"]): int(r["n"]) for r in rows}
+
+        # Disable selection for empty collections and mark EMPTY_ROLE for delegate
+        m = self._coll_model
+        for i in range(m.rowCount()):
+            it = m.item(i, 0)
+            if not it:
+                continue
+            cid = it.data(Qt.UserRole)
+            if cid is None:
+                # 'All' row
+                it.setFlags(it.flags() | (Qt.ItemIsEnabled | Qt.ItemIsSelectable))
+                it.setData(False, EMPTY_ROLE)
+                continue
+            n = self._coll_counts.get(int(cid), 0)
+            empty = (n == 0)
+            it.setData(empty, EMPTY_ROLE)
+            if empty:
+                it.setFlags(it.flags() & ~(Qt.ItemIsEnabled | Qt.ItemIsSelectable))
+            else:
+                it.setFlags(it.flags() | (Qt.ItemIsEnabled | Qt.ItemIsSelectable))
+
+        # force view repaint
+        if m.rowCount() > 0:
+            tl = m.index(0, 0)
+            br = m.index(m.rowCount() - 1, 0)
+            m.dataChanged.emit(tl, br, [])
 
     def _handle_drop(self, product_id: int, new_status: str):
         try:
