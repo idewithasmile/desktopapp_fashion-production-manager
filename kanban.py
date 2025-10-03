@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor
 from models import ProductInfo
-from common import STATUSES, STATUS_BG, PREFS, BUS, scale_into_box
+from common import STATUSES, STATUS_BG, PREFS, BUS, scale_into_box, pm_from_blob_safe
 from db import DatabaseManager
 
 MIMETYPE = "application/x-product-id"
@@ -49,9 +49,12 @@ class ProductCard(QFrame):
         self.lay.addLayout(self.info)
         self.pb = QProgressBar(); self.lay.addWidget(self.pb)
         if self.product.image_data:
-            pm = QPixmap(); pm.loadFromData(self.product.image_data)
-            self.img._orig_pm = pm
-            self._apply_card_image(pm)
+            pm = pm_from_blob_safe(self.product.image_data)
+            if not pm.isNull():
+                self.img._orig_pm = pm
+                self._apply_card_image(pm)
+            else:
+                self.img.setText("No Image")
         else:
             self.img.setText("No Image")
         self.pb.setValue(int(self.product.progress_pct or 0))

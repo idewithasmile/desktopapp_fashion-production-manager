@@ -4,22 +4,18 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
     QDoubleSpinBox, QInputDialog, QMenu, QHeaderView, QTabWidget, QTextEdit, QDateEdit, QStackedLayout,
-    QListWidget, QListWidgetItem, QSpinBox
+    QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout
 )
 from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader
 from PySide6.QtCore import QBuffer, QByteArray
 from db import DatabaseManager
 from models import ProductInfo
-from common import STATUSES, PREFS, BUS, STATUS_COLORS, scale_into_box
+from common import STATUSES, PREFS, BUS, STATUS_COLORS, scale_into_box, pm_from_blob_safe
 from mimetypes import guess_type
 import io, unicodedata, os
 
 def _pm_from_blob(blob) -> QPixmap:
-    pm = QPixmap()
-    if not blob: return pm
-    try: pm.loadFromData(bytes(blob))
-    except Exception: pass
-    return pm
+    return pm_from_blob_safe(blob)
 
 class NewCollectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -131,7 +127,8 @@ class ProductDialog(QDialog):
             if b:
                 self.image_bytes = b
                 self.image_mime = (img[0].get("mime") or "image/jpeg")
-                px = QPixmap(); px.loadFromData(b); self.img.setPixmap(px.scaled(218,158, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                px = pm_from_blob_safe(b)
+                self.img.setPixmap(px.scaled(218,158, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _reload_collections_and_select(self, pick_id: int | None):
         self.cb_collection.blockSignals(True)
@@ -152,7 +149,7 @@ class ProductDialog(QDialog):
         with open(fn, "rb") as f:
             self.image_bytes = f.read()
         self.image_mime = guess_type(fn)[0] or "image/jpeg"
-        px = QPixmap(); px.loadFromData(self.image_bytes)
+        px = pm_from_blob_safe(self.image_bytes)
         self.img.setPixmap(px.scaled(218,158, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _rm(self):
@@ -307,7 +304,7 @@ class ProductListWidget(QWidget):
             img = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=(SELECT id FROM dbo.products WHERE product_code=?)", [r['product_code']])
             lbl = QLabel(); lbl.setFixedSize(64,64); lbl.setAlignment(Qt.AlignCenter); lbl.setStyleSheet("border:1px solid #eee;background:#fafafa")
             if img and img[0].get('thumb'):
-                px = QPixmap(); px.loadFromData(img[0]['thumb'])
+                px = pm_from_blob_safe(img[0]['thumb'])
                 lbl.setPixmap(px.scaled(64,64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.tbl.setCellWidget(i,0,lbl)
             self.tbl.setRowHeight(i, 72)
@@ -435,6 +432,7 @@ class ProductsManagementWidget(QWidget):
     def __init__(self, db: DatabaseManager):
         super().__init__()
         self.db = db
+        self._bus_connected = False
         self._ui()
         self.reload_filters()
         self.search()
@@ -565,11 +563,18 @@ class ProductsManagementWidget(QWidget):
         for r in rows:
             row = self.tbl.rowCount(); self.tbl.insertRow(row)
 
-            # Ảnh (blob)
+            # Ảnh: ưu tiên blob thumb, fallback blob DB, cuối cùng bỏ trống
             it0 = QTableWidgetItem()
-            blob = r.get("thumb")
-            pm = _pm_from_blob(blob)
-            it0.setIcon(QIcon(pm))
+            pm = QPixmap()
+            th = r.get("thumb")
+            if isinstance(th, (bytes, bytearray, memoryview)):
+                pm = pm_from_blob_safe(th)
+            elif isinstance(th, str) and th:
+                pm = QPixmap(th)
+            if pm.isNull():
+                blob = self.db.product_primary_image_blob(int(r["id"]))
+                pm = pm_from_blob_safe(blob)
+            it0.setIcon(QIcon(scale_into_box(pm, QSize(40,40))))
             it0.setData(Qt.UserRole, int(r["id"]))  # lưu pid vào cột 0
             self.tbl.setItem(row, 0, it0)
 
@@ -597,14 +602,15 @@ class ProductsManagementWidget(QWidget):
         self.grid.clear()
         for r in rows:
             item = QListWidgetItem()
-            # Prefer bytes from view
-            thumb_row = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=?", [int(r["id"])])
             pm = QPixmap()
-            if thumb_row and thumb_row[0].get("thumb"):
-                pm.loadFromData(thumb_row[0]["thumb"])
-            else:
-                img_path = r.get("thumb") or self.db.product_primary_image(int(r["id"]))
-                pm = scale_into_box(QPixmap(img_path or ""), QSize(160,160))
+            th = r.get("thumb")
+            if isinstance(th, (bytes, bytearray, memoryview)):
+                pm = pm_from_blob_safe(th)
+            elif isinstance(th, str) and th:
+                pm = QPixmap(th)
+            if pm.isNull():
+                blob = self.db.product_primary_image_blob(int(r["id"]))
+                pm = pm_from_blob_safe(blob)
             item.setIcon(QIcon(scale_into_box(pm, QSize(160,160))))
             item.setText(f"{r['product_code']}\n{r.get('product_name','')}")
             item.setToolTip(f"SKU: {r.get('sku','')} | {r.get('status','')}")
@@ -622,20 +628,18 @@ class ProductsManagementWidget(QWidget):
         if not pid: return
         
         m = QMenu(self)
-        a_edit = m.addAction("Sửa"); a_del = m.addAction("Xóa"); a_view = m.addAction("Xem chi tiết")
+        a_edit = m.addAction("Chỉnh sửa"); a_del = m.addAction("Xóa")
         act = m.exec(self.tbl.viewport().mapToGlobal(pos))
         if act == a_edit: self._edit_product(int(pid))
         elif act == a_del: self._delete_product(int(pid))
-        elif act == a_view: self._view_product(int(pid))
 
     def _row_menu(self):
         btn = self.sender(); pid = btn.property("pid")
         m = QMenu(self)
-        a_edit = m.addAction("Sửa"); a_del = m.addAction("Xóa"); a_view = m.addAction("Xem chi tiết")
+        a_edit = m.addAction("Chỉnh sửa"); a_del = m.addAction("Xóa")
         act = m.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
         if act == a_edit: self._edit_product(int(pid))
         elif act == a_del: self._delete_product(int(pid))
-        elif act == a_view: self._view_product(int(pid))
 
     def _edit_product(self, pid: int):
         dlg = ProductFormDialog(self.db, pid=pid, parent=self)
@@ -853,9 +857,9 @@ class ProductsManagementWidget(QWidget):
         )
 
     def _bus_connect(self):
-        try: BUS.data_changed.disconnect(self._on_bus)
-        except Exception: pass
-        BUS.data_changed.connect(self._on_bus)
+        if not self._bus_connected:
+            BUS.data_changed.connect(self._on_bus)
+            self._bus_connected = True
         self._bus_reload_pending = False
 
     def _on_bus(self, entity, action, ids, fields):
@@ -878,7 +882,14 @@ class ProductsManagementWidget(QWidget):
 
     def _on_table_dbl(self, it):
         pid = self._pid_from_row(it.row())
-        if pid: self._view_product(int(pid))
+        if pid: self._edit_product(int(pid))
+
+    def closeEvent(self, e):
+        if self._bus_connected:
+            try: BUS.data_changed.disconnect(self._on_bus)
+            except Exception: pass
+            self._bus_connected = False
+        super().closeEvent(e)
 
 
 class ProductFormDialog(QDialog):
@@ -888,61 +899,259 @@ class ProductFormDialog(QDialog):
         self._ui(); self._load()
 
     def _ui(self):
-        lay = QVBoxLayout(self)
-        self.tabs = QTabWidget(); lay.addWidget(self.tabs)
-        # Tab 1
-        w1 = QWidget(); f1 = QFormLayout(w1)
-        self.ed_code = QLineEdit(); self.ed_name=QLineEdit(); self.ed_sku=QLineEdit()
-        self.cmb_status = QComboBox(); [self.cmb_status.addItem(x["name"], x["code"]) for x in self.db.list_status()]
-        self.cmb_coll = QComboBox(); self.cmb_coll.addItem("—", None); [self.cmb_coll.addItem(r["name"], r["id"]) for r in self.db.list_collections()]
-        self.cmb_sprint = QComboBox(); self.cmb_sprint.addItem("—", None); [self.cmb_sprint.addItem(r["name"], r["id"]) for r in self.db.list_sprints()]
-        f1.addRow("Mã", self.ed_code); f1.addRow("Tên", self.ed_name); f1.addRow("SKU", self.ed_sku)
-        f1.addRow("Trạng thái", self.cmb_status); f1.addRow("Collection", self.cmb_coll); f1.addRow("Sprint", self.cmb_sprint)
-        self.tabs.addTab(w1, "Cơ bản")
-        # Tab 2: Hình ảnh
-        w2 = QWidget(); v2 = QVBoxLayout(w2)
-        self.lst_img = QListWidget(); self.lst_img.setViewMode(QListWidget.IconMode); self.lst_img.setIconSize(QSize(160,160))
-        hb = QHBoxLayout(); self.btn_add_img=QPushButton("Thêm ảnh"); self.btn_del_img=QPushButton("Xóa"); self.btn_primary=QPushButton("Đặt ảnh chính")
-        hb.addWidget(self.btn_add_img); hb.addWidget(self.btn_del_img); hb.addWidget(self.btn_primary)
-        v2.addWidget(self.lst_img); v2.addLayout(hb)
-        self.btn_add_img.clicked.connect(self._add_img); self.btn_del_img.clicked.connect(self._del_img); self.btn_primary.clicked.connect(self._primary_img)
-        self.tabs.addTab(w2, "Hình ảnh")
-        # Tab 3: BOM
-        try:
-            from bom import BOMWidget
-            self.bom = BOMWidget(self.db, parent=self)
-        except Exception:
-            self.bom = QLabel("BOMWidget chưa khả dụng")
-        self.tabs.addTab(self.bom, "BOM")
-        # Tab 4: Lịch sử
-        self.audit = QTextEdit(); self.audit.setReadOnly(True)
-        self.tabs.addTab(self.audit, "Lịch sử")
-        # buttons
-        hb2 = QHBoxLayout(); self.btn_save = QPushButton("Lưu"); self.btn_close=QPushButton("Đóng")
-        if self.ro: self.btn_save.setDisabled(True)
-        hb2.addStretch(1); hb2.addWidget(self.btn_save); hb2.addWidget(self.btn_close)
-        lay.addLayout(hb2)
-        self.btn_close.clicked.connect(self.reject); self.btn_save.clicked.connect(self._save)
+        self.setWindowTitle("Chỉnh sửa sản phẩm")
+        self.resize(1200, 760)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(10)
+
+        # ---- MENU trên cùng, sát góc trái
+        menubar = QHBoxLayout()
+        menubar.setContentsMargins(0, 0, 0, 0); menubar.setSpacing(6)
+
+        def tb(text, icon_std=None, slot=None):
+            b = QToolButton(self); b.setText(text); b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            if icon_std is not None:
+                b.setIcon(self.style().standardIcon(icon_std))
+            if slot: b.clicked.connect(slot)
+            return b
+        self.btn_save   = tb("Lưu",   QStyle.SP_DialogSaveButton, self._on_save_clicked)
+        self.btn_addimg = tb("Thêm ảnh", QStyle.SP_DialogOpenButton, getattr(self, "_add_img", None))
+        self.btn_setpri = tb("Đặt ảnh chính", QStyle.SP_ArrowUp, getattr(self, "_set_primary_image", None))
+        self.btn_delimg = tb("Xóa ảnh", QStyle.SP_TrashIcon, getattr(self, "_remove_selected_image", None))
+        self.btn_bom    = tb("Mở BOM chi tiết", QStyle.SP_FileDialogDetailedView, getattr(self, "_open_bom_widget", None))
+
+        for b in (self.btn_save, self.btn_addimg, self.btn_setpri, self.btn_delimg, self.btn_bom):
+            if b is not None: menubar.addWidget(b)
+        menubar.addStretch(1)
+        root.addLayout(menubar)
+
+        # ---- VÙNG NỘI DUNG: form trái (3/4) + ô ảnh phải (1/4)
+        content = QGridLayout(); content.setHorizontalSpacing(12); content.setVerticalSpacing(10)
+        content.setColumnStretch(0, 3); content.setColumnStretch(1, 1)
+        root.addLayout(content, 1)
+
+        # Form trái
+        left_card = QFrame(); left_card.setObjectName("LeftCard")
+        left_card.setStyleSheet("QFrame#LeftCard{background:#fff;border:1px solid #e5e7eb;border-radius:8px;}")
+        lf = QVBoxLayout(left_card); lf.setContentsMargins(12, 12, 12, 12); lf.setSpacing(10)
+
+        # Thông tin cơ bản
+        gb_basic = QGroupBox("Thông tin cơ bản"); gl = QFormLayout(gb_basic)
+        gl.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        gl.setFormAlignment(Qt.AlignTop); gl.setHorizontalSpacing(12); gl.setVerticalSpacing(8)
+
+        def add_row(name, label):
+            w = getattr(self, name, None)
+            if w is not None: gl.addRow(label, w)
+
+        add_row("ed_code",       "Mã:")
+        add_row("ed_name",       "Tên:")
+        add_row("ed_sku",        "SKU:")
+        add_row("cb_status",     "Trạng thái:")
+        add_row("cb_collection", "Bộ sưu tập:")
+        add_row("cb_sprint",     "Sprint:")
+
+        lf.addWidget(gb_basic)
+
+        # Liên kết thực thể sẵn có: Vải chính (BOM active)
+        gb_rel = QGroupBox("Liên quan"); fl = QFormLayout(gb_rel)
+        self.cb_main_fabric = QComboBox(self)
+        self.lbl_fabric_sup = QLabel("")  # hiển thị NCC từ view v_product_main_fabric nếu có
+        fl.addRow("Vải chính:", self.cb_main_fabric)
+        fl.addRow("Nhà CC vải:", self.lbl_fabric_sup)
+        lf.addWidget(gb_rel, 1)
+
+        content.addWidget(left_card, 0, 0, 1, 1)
+
+        # Ô ảnh phải, trên cùng
+        right_card = QFrame(); right_card.setObjectName("RightCard")
+        right_card.setStyleSheet("QFrame#RightCard{background:#fff;border:1px solid #e5e7eb;border-radius:8px;}")
+        right_card.setMinimumWidth(320); right_card.setMaximumWidth(380)
+        rv = QVBoxLayout(right_card); rv.setContentsMargins(12, 12, 12, 12); rv.setSpacing(8)
+        self.img_preview = QLabel("Chưa có ảnh"); self.img_preview.setAlignment(Qt.AlignCenter)
+        self.img_preview.setFixedHeight(240)
+        self.img_preview.setStyleSheet("QLabel{background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;}")
+        rv.addWidget(QLabel("Ảnh hiển thị")); rv.addWidget(self.img_preview, 1)
+        content.addWidget(right_card, 0, 1, 1, 1)
+
+        # Tabs chi tiết (giữ tab sẵn có nếu có)
+        if not hasattr(self, "tabs"):
+            self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        root.addWidget(self.tabs, 1)
+
+        # Footer
+        self.bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.bb.accepted.connect(self._on_save_clicked); self.bb.rejected.connect(self.reject)
+        root.addWidget(self.bb)
+
+        # sự kiện
+        self.cb_main_fabric.currentIndexChanged.connect(self._on_main_fabric_changed)
+        lst = getattr(self, "lst_img", None)
+        if lst is not None:
+            lst.currentItemChanged.connect(lambda *_: self._refresh_primary_preview(from_selection=True))
+
+        QTimer.singleShot(0, self._refresh_primary_preview)
 
     def _load(self):
+        # Tạo các widget form nếu chưa có
+        if not hasattr(self, "ed_code"):
+            self.ed_code = QLineEdit()
+            self.ed_name = QLineEdit()
+            self.ed_sku = QLineEdit()
+            self.cmb_status = QComboBox()
+            [self.cmb_status.addItem(x["name"], x["code"]) for x in self.db.list_status()]
+            self.cmb_collection = QComboBox()
+            self.cmb_collection.addItem("—", None)
+            [self.cmb_collection.addItem(r["name"], r["id"]) for r in self.db.list_collections()]
+            self.cmb_sprint = QComboBox()
+            self.cmb_sprint.addItem("—", None)
+            [self.cmb_sprint.addItem(r["name"], r["id"]) for r in self.db.list_sprints()]
+        
+        # Tạo các tab nếu chưa có
+        if self.tabs.count() == 0:
+            # Tab 1: Cơ bản
+            w1 = QWidget(); f1 = QFormLayout(w1)
+            f1.addRow("Mã", self.ed_code); f1.addRow("Tên", self.ed_name); f1.addRow("SKU", self.ed_sku)
+            f1.addRow("Trạng thái", self.cmb_status); f1.addRow("Collection", self.cmb_collection); f1.addRow("Sprint", self.cmb_sprint)
+            self.tabs.addTab(w1, "Cơ bản")
+            
+            # Tab 2: Tổng quan
+            self.tab_over = QWidget(); self.tab_over_tbl = QTableWidget(0, 2, self.tab_over)
+            self.tab_over_tbl.setHorizontalHeaderLabels(["Thuộc tính","Giá trị"])
+            self.tabs.addTab(self.tab_over, "Tổng quan")
+            
+            # Tab 3: Hình ảnh
+            w2 = QWidget(); v2 = QVBoxLayout(w2)
+            self.lst_img = QListWidget(); self.lst_img.setViewMode(QListWidget.IconMode); self.lst_img.setIconSize(QSize(160,160))
+            hb = QHBoxLayout(); self.btn_add_img=QPushButton("Thêm ảnh"); self.btn_del_img=QPushButton("Xóa"); self.btn_primary=QPushButton("Đặt ảnh chính")
+            hb.addWidget(self.btn_add_img); hb.addWidget(self.btn_del_img); hb.addWidget(self.btn_primary)
+            v2.addWidget(self.lst_img); v2.addLayout(hb)
+            self.btn_add_img.clicked.connect(self._add_img); self.btn_del_img.clicked.connect(self._del_img); self.btn_primary.clicked.connect(self._primary_img)
+            self.tabs.addTab(w2, "Ảnh")
+            
+            # Tab 4: BOM (rút gọn, hiển thị dòng chính)
+            self.tab_bom = QWidget(); self.tbl_bom = QTableWidget(0, 3, self.tab_bom)
+            self.tbl_bom.setHorizontalHeaderLabels(["Mã NVL","Tên NVL","Nhà CC vải"])
+            self.tabs.addTab(self.tab_bom, "BOM")
+            
+            # Tab 5: Tồn kho
+            self.tab_inv = QWidget(); self.tbl_inv = QTableWidget(0, 2, self.tab_inv)
+            self.tbl_inv.setHorizontalHeaderLabels(["Kho","Tồn"])
+            self.tabs.addTab(self.tab_inv, "Tồn kho")
+            
+            # Tab 6: Lệnh SX
+            self.tab_wo = QWidget(); self.tbl_wo = QTableWidget(0, 6, self.tab_wo)
+            self.tbl_wo.setHorizontalHeaderLabels(["WO","Trạng thái","SL KH","Bắt đầu","Kết thúc","Xưởng"])
+            self.tabs.addTab(self.tab_wo, "Lệnh SX")
+            
+            # Tab 7: BOM đầy đủ
+            try:
+                from bom import BOMWidget
+                self.bom = BOMWidget(self.db, parent=self)
+            except Exception:
+                self.bom = QLabel("BOMWidget chưa khả dụng")
+            self.tabs.addTab(self.bom, "BOM đầy đủ")
+            
+            # Tab 8: Lịch sử
+            self.audit = QTextEdit(); self.audit.setReadOnly(True)
+            self.tabs.addTab(self.audit, "Lịch sử")
+            
+            # Kết nối lại signal cho preview
+            self.lst_img.currentItemChanged.connect(lambda *_: self._refresh_primary_preview(from_selection=True))
+
         if not self.pid: return
+        
+        # Load thông tin cơ bản
         r = self.db.query("SELECT * FROM dbo.products WHERE id=?", [int(self.pid)])[0]
         self.ed_code.setText(r.get("product_code") or ""); self.ed_name.setText(r.get("product_name") or ""); self.ed_sku.setText(r.get("sku") or "")
         ix = self.cmb_status.findData(r.get("status")); self.cmb_status.setCurrentIndex(max(0, ix))
-        self._set_combo_by_value(self.cmb_coll, r.get("collection_id"))
+        self._set_combo_by_value(self.cmb_collection, r.get("collection_id"))
         self._set_combo_by_value(self.cmb_sprint, r.get("sprint_id"))
+        
+        # 1) Tổng quan
+        row = self.db.product_detail_by_id(int(self.pid))
+        if row:
+            r = row[0]
+            items = [
+                ("Mã", r.get("product_code")),
+                ("Tên", r.get("product_name")),
+                ("SKU", r.get("sku")),
+                ("Trạng thái", r.get("status")),
+                ("Tiến độ %", r.get("progress_pct")),
+                ("Bộ sưu tập", r.get("collection_name")),
+                ("Sprint", r.get("sprint_name")),
+                ("Tạo lúc", str(r.get("created_at") or "")),
+                ("Cập nhật", str(r.get("updated_at") or "")),
+            ]
+            self.tab_over_tbl.setRowCount(len(items))
+            for i,(k,v) in enumerate(items):
+                self.tab_over_tbl.setItem(i,0,QTableWidgetItem(str(k)))
+                self.tab_over_tbl.setItem(i,1,QTableWidgetItem("" if v is None else str(v)))
+        
+        # 2) Ảnh (VARBINARY)
         imgs = self.db.query(
             "SELECT id, is_primary, mime, thumb, bytes FROM dbo.product_images "
             "WHERE product_id=? ORDER BY is_primary DESC, id DESC", [int(self.pid)]
         )
         self.lst_img.clear()
         for im in imgs:
-            blob = im.get("thumb") or im.get("bytes")
-            pm = _pm_from_blob(blob)
+            pm = _pm_from_blob(im.get("thumb") or im.get("bytes"))
             it = QListWidgetItem(QIcon(pm), f"#{im['id']}")
             it.setData(Qt.UserRole, int(im["id"]))
             if im.get("is_primary"): it.setText(f"★ {it.text()}")
             self.lst_img.addItem(it)
+        
+        # 3) BOM (vải chính)
+        mfs = self.db.product_main_fabric(int(self.pid))
+        self.tbl_bom.setRowCount(len(mfs))
+        for i, mf in enumerate(mfs):
+            self.tbl_bom.setItem(i,0,QTableWidgetItem(mf.get("material_code","")))
+            self.tbl_bom.setItem(i,1,QTableWidgetItem(mf.get("material_name","")))
+            self.tbl_bom.setItem(i,2,QTableWidgetItem(mf.get("fabric_supplier_name","")))
+        
+        # 4) Tồn kho (v_product_onhand)
+        invs = self.db.product_onhand(int(self.pid))
+        self.tbl_inv.setRowCount(len(invs))
+        for i, iv in enumerate(invs):
+            self.tbl_inv.setItem(i,0,QTableWidgetItem(str(iv.get("warehouse_id"))))
+            self.tbl_inv.setItem(i,1,QTableWidgetItem(str(iv.get("qty_on_hand"))))
+        
+        # 5) Lệnh sản xuất (v_work_orders)
+        code = row[0].get("product_code") if row else None
+        wos = self.db.product_work_orders(code) if code else []
+        self.tbl_wo.setRowCount(len(wos))
+        for i, w in enumerate(wos):
+            self.tbl_wo.setItem(i,0,QTableWidgetItem(str(w.get("wo_no"))))
+            self.tbl_wo.setItem(i,1,QTableWidgetItem(str(w.get("status"))))
+            self.tbl_wo.setItem(i,2,QTableWidgetItem(str(w.get("planned_qty"))))
+            self.tbl_wo.setItem(i,3,QTableWidgetItem(str(w.get("planned_start") or "")))
+            self.tbl_wo.setItem(i,4,QTableWidgetItem(str(w.get("planned_end") or "")))
+            self.tbl_wo.setItem(i,5,QTableWidgetItem(str(w.get("factory_name") or "")))
+        
+        # VẢI CHÍNH
+        # nạp danh mục NVL
+        mats = self.db.list_materials()
+        self.cb_main_fabric.blockSignals(True)
+        self.cb_main_fabric.clear()
+        for m in mats:
+            self.cb_main_fabric.addItem(f"{m['material_code']} - {m['material_name']}", m["material_code"])
+        self.cb_main_fabric.blockSignals(False)
+
+        # chọn theo BOM active
+        mfs = self.db.product_main_fabric(int(self.pid))
+        cur_code = mfs[0]["material_code"] if mfs else None
+        if cur_code:
+            idx = self.cb_main_fabric.findData(cur_code)
+            if idx >= 0: self.cb_main_fabric.setCurrentIndex(idx)
+        # NCC từ view
+        self.lbl_fabric_sup.setText(mfs[0].get("fabric_supplier_name","") if mfs else "")
+        # preview ảnh
+        self._refresh_primary_preview()
+
+        # Lịch sử
         try:
             aud = self.db.query("SELECT TOP 200 action, at, details FROM dbo.audit_log WHERE entity='products' AND entity_id=? ORDER BY at DESC", [int(self.pid)])
             self.audit.setPlainText("\n".join([f"{a['at']}: {a['action']} {a['details']}" for a in aud]))
@@ -954,9 +1163,24 @@ class ProductFormDialog(QDialog):
             if cmb.itemData(i)==val:
                 cmb.setCurrentIndex(i); return
 
+    def _on_main_fabric_changed(self):
+        code = self.cb_main_fabric.currentData()
+        if not code: return
+        try:
+            # đặt vải chính trong BOM active
+            # self.ed_code: mã sản phẩm (giữ nguyên theo form sẵn có)
+            pcode = self.ed_code.text().strip()
+            if pcode:
+                self.db.set_main_fabric(pcode, code)
+                # cập nhật NCC hiển thị lại
+                mf = self.db.product_main_fabric(int(self.pid))
+                self.lbl_fabric_sup.setText(mf[0].get("fabric_supplier_name","") if mf else "")
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e))
+
     def _save(self):
         code = self.ed_code.text().strip(); name=self.ed_name.text().strip(); sku=self.ed_sku.text().strip()
-        st = self.cmb_status.currentData(); coll=self.cmb_coll.currentData(); spr=self.cmb_sprint.currentData()
+        st = self.cmb_status.currentData(); coll=self.cmb_collection.currentData(); spr=self.cmb_sprint.currentData()
         self.db.upsert_product(code, name, sku, st, coll, spr, None)  # progress None
         if not self.pid:
             self.pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])[0]["id"]
@@ -981,3 +1205,52 @@ class ProductFormDialog(QDialog):
         img_id = int(it.data(Qt.UserRole))
         self.db.execute("UPDATE dbo.product_images SET is_primary=CASE WHEN id=? THEN 1 ELSE 0 END WHERE product_id=?", [img_id, int(self.pid)])
         self._load()
+
+    def _on_save_clicked(self):
+        # gọi hàm save hiện có nếu tồn tại, rồi đóng dialog
+        for fn in ("save", "_save", "_do_save", "on_save"):
+            f = getattr(self, fn, None)
+            if callable(f):
+                try:
+                    res = f()
+                    if res is False: return
+                except Exception as e:
+                    QMessageBox.critical(self, "Lỗi", str(e)); return
+                break
+        self.accept()
+
+    def _refresh_primary_preview(self, from_selection: bool=False):
+        pm = QPixmap()
+        if from_selection and hasattr(self, "lst_img") and self.lst_img.currentItem():
+            iid = self.lst_img.currentItem().data(Qt.UserRole)
+            if iid:
+                row = self.db.query("SELECT TOP 1 COALESCE(thumb,bytes) AS blob FROM dbo.product_images WHERE id=?", [int(iid)])
+                if row and row[0].get("blob"): pm = pm_from_blob_safe(row[0]["blob"])
+        if pm.isNull():
+            try:
+                blob = self.db.product_primary_image_blob(int(self.pid))
+                pm = pm_from_blob_safe(blob)
+            except Exception: pass
+        if pm.isNull():
+            self.img_preview.setText("Chưa có ảnh")
+        else:
+            self.img_preview.setPixmap(pm.scaled(self.img_preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # scale lại preview cho nét khi đổi kích thước
+        self._refresh_primary_preview()
+
+    def _open_bom_widget(self):
+        try:
+            from bom import BOMWidget
+            dlg = BOMWidget(self.db)
+            # chọn đúng sản phẩm hiện tại
+            code = self.ed_code.text().strip()
+            if code and dlg.cb.findData(code) >= 0:
+                dlg.cb.setCurrentIndex(dlg.cb.findData(code))
+                dlg._on_pick_product()
+            dlg.setWindowModality(Qt.ApplicationModal)
+            dlg.show()
+        except Exception:
+            pass

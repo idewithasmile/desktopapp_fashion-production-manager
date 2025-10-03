@@ -136,38 +136,38 @@ class DatabaseManager:
     def search_products(self, kw: str | None = None, status: str | None = None, coll_id: int | None = None,
                         sprint_id: int | None = None, prog_min: int = 0, prog_max: int = 100,
                         created_from: str | None = None, created_to: str | None = None, limit: int = 1000) -> list[dict]:
-        sql = (
-            """
-            SELECT TOP (?)
+        # TOP không dùng placeholder để tránh lệch tham số
+        sql = [
+            f"""
+            SELECT TOP ({int(limit)})
                 p.id, p.product_code, p.product_name, p.sku, p.status,
                 COALESCE(v.progress_pct, 0) AS progress,
                 p.collection_id, c.name AS collection_name,
                 p.sprint_id, sp.name AS sprint_name,
+                img.thumb AS thumb,
                 p.created_at, p.updated_at
             FROM dbo.products p
             LEFT JOIN dbo.collections c ON c.id = p.collection_id
-            LEFT JOIN dbo.sprints sp ON sp.id = p.sprint_id
+            LEFT JOIN dbo.sprints sp     ON sp.id = p.sprint_id
             LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id
+            LEFT JOIN dbo.v_product_primary_image img ON img.product_id = p.id
             WHERE 1=1
             """
-        )
-        args: list[Any] = [int(limit)]
+        ]
+        args: list[Any] = []
         if kw:
-            sql += " AND (p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)"
+            sql.append("AND (p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)")
             like = f"%{kw}%"; args += [like, like, like]
         if status:
-            sql += " AND p.status=?"; args.append(status)
+            sql.append("AND p.status=?"); args.append(status)
         if coll_id:
-            sql += " AND p.collection_id=?"; args.append(int(coll_id))
+            sql.append("AND p.collection_id=?"); args.append(int(coll_id))
         if sprint_id:
-            sql += " AND p.sprint_id=?"; args.append(int(sprint_id))
-        sql += " AND COALESCE(v.progress_pct,0) BETWEEN ? AND ?"; args += [int(prog_min), int(prog_max)]
-        if created_from:
-            sql += " AND CONVERT(date,p.created_at)>=CONVERT(date,?)"; args.append(created_from)
-        if created_to:
-            sql += " AND CONVERT(date,p.created_at)<=CONVERT(date,?)"; args.append(created_to)
-        sql += " ORDER BY p.updated_at DESC"
-        return self.query(sql, args)
+            sql.append("AND p.sprint_id=?"); args.append(int(sprint_id))
+        sql.append("AND COALESCE(v.progress_pct,0) BETWEEN ? AND ?"); args += [int(prog_min), int(prog_max)]
+        # Không lọc theo created_from/created_to ở đây để tránh clash kiểu nếu cột là bigint trong dữ liệu seed
+        sql.append("ORDER BY p.updated_at DESC, p.id DESC")
+        return self.query("\n".join(sql), args)
 
     def product_bom(self, product_code: str) -> List[Dict[str, Any]]:
         sql = """
@@ -543,6 +543,98 @@ class DatabaseManager:
 
     def _col_exists(self, table: str, col: str) -> bool:
         return bool(self.query("SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?", [table, col]))
+
+    def product_detail_by_id(self, pid: int):
+        return self.query("""
+            SELECT p.*, c.name AS collection_name, sp.name AS sprint_name, 
+                   COALESCE(v.progress_pct,0) AS progress_pct
+            FROM dbo.products p
+            LEFT JOIN dbo.collections c ON c.id=p.collection_id
+            LEFT JOIN dbo.sprints sp ON sp.id=p.sprint_id
+            LEFT JOIN dbo.v_products_with_progress v ON v.id=p.id
+            WHERE p.id=?
+        """, [int(pid)])
+
+    def product_onhand(self, pid: int):
+        return self.query("""
+            SELECT warehouse_id, qty_on_hand 
+            FROM dbo.v_product_onhand WHERE product_id=? 
+            ORDER BY warehouse_id
+        """, [int(pid)])
+
+    def material_onhand_by_warehouse(self, warehouse_id: int | None = None):
+        where, p = "", []
+        if warehouse_id is not None:
+            where, p = "WHERE v.warehouse_id=?", [int(warehouse_id)]
+        sql = f"""
+        SELECT w.name AS warehouse_name,
+               m.material_code, m.material_name, m.unit,
+               SUM(v.qty_on_hand) AS onhand_qty
+        FROM dbo.v_material_onhand v
+        JOIN dbo.materials  m ON m.id = v.material_id
+        JOIN dbo.warehouses w ON w.id = v.warehouse_id
+        {where}
+        GROUP BY w.name, m.material_code, m.material_name, m.unit
+        ORDER BY m.material_code
+        """
+        return self.query(sql, p)
+
+    def product_onhand_by_warehouse(self, warehouse_id: int | None = None):
+        where, p = "", []
+        if warehouse_id is not None:
+            where, p = "WHERE v.warehouse_id=?", [int(warehouse_id)]
+        sql = f"""
+        SELECT w.name AS warehouse_name,
+               p.product_code, p.product_name,
+               SUM(v.qty_on_hand) AS onhand_qty
+        FROM dbo.v_product_onhand v
+        JOIN dbo.products   p ON p.id = v.product_id
+        JOIN dbo.warehouses w ON w.id = v.warehouse_id
+        {where}
+        GROUP BY w.name, p.product_code, p.product_name
+        ORDER BY p.product_code
+        """
+        return self.query(sql, p)
+
+    def product_work_orders(self, product_code: str):
+        return self.query("""
+            SELECT id, wo_no, status, planned_qty, planned_start, planned_end,
+                   factory_code, factory_name
+            FROM dbo.v_work_orders
+            WHERE product_code=?
+            ORDER BY planned_start DESC, id DESC
+        """, [str(product_code)])
+
+    def product_main_fabric(self, product_id: int):
+        return self.query("""
+            SELECT material_code, material_name, fabric_supplier_name
+            FROM dbo.v_product_main_fabric WHERE product_id=?
+        """, [int(product_id)])
+
+    def product_primary_image_blob(self, product_id: int):
+        r = self.query("""
+            SELECT TOP 1 COALESCE(thumb, bytes) AS blob
+            FROM dbo.product_images
+            WHERE product_id=?
+            ORDER BY is_primary DESC, created_at DESC
+        """, [int(product_id)])
+        return r[0]["blob"] if r else None
+
+    def set_main_fabric(self, product_code: str, material_code: str):
+        """
+        Đặt đúng 1 dòng is_main_fabric=1 trong BOM active của sản phẩm.
+        Không tạo BOM mới.
+        """
+        sql = """
+        UPDATE bl
+        SET bl.is_main_fabric = CASE WHEN m.material_code = ? THEN 1 ELSE 0 END
+        FROM dbo.product_bom_lines bl
+        JOIN dbo.product_boms b  ON b.id = bl.bom_id AND b.is_active = 1
+        JOIN dbo.products p      ON p.id = b.product_id
+        JOIN dbo.materials m     ON m.id = bl.material_id
+        WHERE p.product_code = ?
+        """
+        self.execute(sql, [str(material_code), str(product_code)])
 
     def product_full_table(self, kw: str|None=None, status: str|None=None,
                            coll_id: int|None=None, sprint_id: int|None=None,

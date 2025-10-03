@@ -321,3 +321,21 @@ def connect_once(signal, slot, owner):
         signal.connect(slot)
         setattr(owner, key, True)
 
+def pm_from_blob_safe(blob) -> QPixmap:
+    pm = QPixmap()
+    if not blob: return pm
+    try:
+        data = bytes(blob)
+        sig = data[:12]
+        ok = (
+            sig.startswith(b"\x89PNG\r\n\x1a\n") or
+            sig[:3] == b"\xff\xd8\xff" or
+            sig[:6] in (b"GIF87a", b"GIF89a") or
+            sig[:2] == b"BM" or
+            (sig[:4] == b"RIFF" and b"WEBP" in sig[:12])
+        )
+        if ok: pm.loadFromData(data)
+    except Exception:
+        pass
+    return pm
+

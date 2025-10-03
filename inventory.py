@@ -44,14 +44,14 @@ class InventoryWidget(QWidget):
         wid=self.cb_wh.currentData()
         key=self.ed_key.text().strip().upper() or None
 
-        mats=self.db.material_onhand(wid)
-        if key: mats=[r for r in mats if key in str(r.get("material_code","" )).upper()]
-        cols=["warehouse_code","material_code","material_name","onhand_qty","unit"]
+        mats = self.db.material_onhand_by_warehouse(wid)
+        if key: mats = [r for r in mats if key in str(r.get("material_code","")).upper()]
+        cols = ["warehouse_name","material_code","material_name","unit","onhand_qty"]
         self._fill(self.tbl_mat, mats, cols)
 
-        prods=self.db.product_onhand(wid)
-        if key: prods=[r for r in prods if key in str(r.get("product_code","" )).upper()]
-        cols2=["warehouse_code","product_code","product_name","onhand_qty","unit"]
+        prods = self.db.product_onhand_by_warehouse(wid)
+        if key: prods = [r for r in prods if key in str(r.get("product_code","")).upper()]
+        cols2 = ["warehouse_name","product_code","product_name","onhand_qty"]
         self._fill(self.tbl_prod, prods, cols2)
 
     def _fill(self, tbl, rows, cols):
