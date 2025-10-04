@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 from typing import Optional, Callable
 
-from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer, QSignalBlocker
+from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer
 from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
@@ -41,7 +41,6 @@ class ProductList(QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setAutoScroll(True)
         self.setAutoScrollMargin(36)
-        # Do NOT set WA_OpaquePaintEvent to avoid stale frame when switching tabs
 
         # Solid background to prevent transparency artifacts
         self.setStyleSheet(
@@ -114,7 +113,7 @@ class ProductList(QListWidget):
             e.acceptProposedAction(); self.title_cb(); return  # do NOT call super()
 
         # Move ACROSS lists (backlog ↔ collection or collection ↔ collection)
-        ids_text = e.mimeData().text()
+        ids_text = e.mimeData().text() if e.mimeData() else ""
         ids = [int(x) for x in ids_text.split(",") if x.strip().isdigit()]
         if not ids:
             e.ignore(); return
@@ -148,19 +147,26 @@ class ProductList(QListWidget):
             v.setAutoScroll(False)
 
         try:
-            sel_rows = []
             if isinstance(src, ProductList) and src is not self:
-                for it in src.selectedItems():
+                # KHÔNG dùng selectedItems() vì có thể mất chọn khi thả
+                order = []
+                for i in range(src.count()):
+                    it = src.item(i)
                     pid = int(it.data(Qt.UserRole) or 0)
                     if pid in ids:
-                        sel_rows.append((src.row(it), it))
-                sel_rows.sort()
+                        order.append((i, it))
+                order.sort()
 
-                for _, it in reversed(sel_rows):
+                # gỡ ở src từ dưới lên
+                moving = []
+                for _, it in reversed(order):
                     src.takeItem(src.row(it))
+                    moving.append(it)
+                moving.reverse()
 
+                # chèn vào đích
                 insert_at = target_row
-                for _, it in sel_rows:
+                for it in moving:
                     self.insertItem(insert_at, it)
                     insert_at += 1
         finally:
@@ -194,6 +200,7 @@ class CollectionSection(QWidget):
         super().__init__()
         self.db = db
         self.coll = coll  # {id, code, name}
+        self.btn_delete = None
         self._ui()
 
     def _ui(self):
@@ -235,6 +242,18 @@ class CollectionSection(QWidget):
         self.lst = ProductList(self.coll["id"], self._refresh_title)
         self.lst.internal_reordered.connect(self._reorder)
         self.lst.moved_into.connect(self._moved_into)
+        
+        # Auto-fit settings for collection lists
+        self.lst.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lst.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.lst.setUniformItemSizes(True)
+        self.lst.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+        # auto-fit khi dữ liệu thay đổi
+        self.lst.model().rowsInserted.connect(lambda *_: self._fit_list_height())
+        self.lst.model().rowsRemoved.connect(lambda *_: self._fit_list_height())
+        
         root.addWidget(self.lst)
 
         # Footer
@@ -248,15 +267,27 @@ class CollectionSection(QWidget):
             self.btn_delete.hide()
             self.btn_delete.setParent(None)
             self.btn_delete.deleteLater()
-        except Exception:
-            pass
+        finally:
+            self.btn_delete = None  # tránh dùng lại sau khi xóa
         root.addLayout(ftr)
 
         self.reload()
 
     def _refresh_title(self):
         self.lbl.setText(f"{self.coll['code']} — {self.coll['name']}  ({self.lst.count()} work items)")
-        self.btn_delete.setEnabled(self.lst.count() == 0)
+        if self.btn_delete is not None:
+            self.btn_delete.setEnabled(self.lst.count() == 0)
+
+    def _fit_list_height(self):
+        rows = self.lst.count()
+        rh = self.lst.sizeHintForRow(0) or (self.lst.fontMetrics().height() + 18)
+        sp = self.lst.spacing()
+        m = self.lst.contentsMargins().top() + self.lst.contentsMargins().bottom()
+        frame = self.lst.frameWidth() * 2
+        h = rows * rh + max(rows - 1, 0) * sp + m + frame + 2
+        h = max(80, h)  # tối thiểu cho đẹp
+        self.lst.setMinimumHeight(h)
+        self.lst.setMaximumHeight(h)
 
     def _menu(self, btn):
         m = QMenu(self)
@@ -265,7 +296,7 @@ class CollectionSection(QWidget):
             "QMenu::item:selected { background:#e9f2ff; color:#111; }"
         )
         act_rename = QAction("Đổi tên bộ sưu tập", self)
-        act_delete = QAction("Xóa bộ sưu tập", self); act_delete.setEnabled(self.lst.count() == 0)
+        act_delete = QAction("Xóa bộ sưu tập", self)  # cho phép bấm, sẽ chặn trong hàm xóa
         act_rename.triggered.connect(self._rename_collection)
         act_delete.triggered.connect(self._delete_collection)
         m.addAction(act_rename); m.addAction(act_delete)
@@ -284,6 +315,7 @@ class CollectionSection(QWidget):
             it.setData(Qt.UserRole, int(r["id"]))
             self.lst.addItem(it)
         self._refresh_title()
+        self._fit_list_height()
 
     # ---- DB actions
     def _reorder(self, coll_id: int, ordered_ids: list[int]):
@@ -291,8 +323,8 @@ class CollectionSection(QWidget):
             self.db.reorder_collection(int(coll_id), ordered_ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-        # chỉ cập nhật tiêu đề, không reload toàn bộ
         self._refresh_title()
+        self._fit_list_height()
 
     def _moved_into(self, target_coll_id_or_minus1: int, ids: list[int]):
         try:
@@ -303,8 +335,8 @@ class CollectionSection(QWidget):
                 self.db.assign_products_to_collection(target, ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-        # chỉ cập nhật tiêu đề, không reload toàn bộ
         self._refresh_title()
+        self._fit_list_height()
 
     def _create_product(self):
         dlg = ProductDialog(self.db)
@@ -327,7 +359,9 @@ class CollectionSection(QWidget):
         new_name, ok = QInputDialog.getText(self, "Đổi tên", "Tên mới:", text=self.coll["name"])
         if not ok or not new_name.strip(): return
         try:
-            self.db.execute("UPDATE dbo.collections SET name=? WHERE id=", [new_name.strip(), int(self.coll["id"])])
+            # FIX: thiếu điều kiện WHERE id=?
+            self.db.execute("UPDATE dbo.collections SET name=? WHERE id=?",
+                            [new_name.strip(), int(self.coll["id"])])
             self.coll["name"] = new_name.strip()
             self._refresh_title()
             self.changed.emit()
@@ -336,9 +370,17 @@ class CollectionSection(QWidget):
 
     def _delete_collection(self):
         try:
-            n = self.db.query("SELECT COUNT(1) AS n FROM dbo.products WHERE collection_id=?", [int(self.coll["id"])])[0]["n"]
+            n = self.db.query("SELECT COUNT(1) AS n FROM dbo.products WHERE collection_id=?",
+                              [int(self.coll["id"])])[0]["n"]
             if int(n) > 0:
-                QMessageBox.information(self, "Thông báo", "Bộ sưu tập không rỗng."); return
+                QMessageBox.information(self, "Thông báo",
+                                        f"Bộ sưu tập không rỗng. Đang có {int(n)} sản phẩm.")
+                return
+            ret = QMessageBox.question(self, "Xác nhận xóa",
+                                       f"Xóa bộ sưu tập “{self.coll['code']} · {self.coll['name']}”?",
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                return
             self.db.exec_proc("usp_collection_delete", [int(self.coll["id"])])
             self.changed.emit()
         except Exception as e:
@@ -440,7 +482,6 @@ class BacklogBoard(QWidget):
         if not ok2 or not name.strip():
             return
         try:
-            # dùng helper nếu có, fallback USP
             if hasattr(self.db, "collection_create"):
                 self.db.collection_create(code.strip(), name.strip())
             else:
@@ -458,7 +499,6 @@ class BacklogBoard(QWidget):
     def _create_product_in_backlog(self):
         dlg = ProductDialog(self.db)
         if dlg.exec() == QDialog.Accepted:
-            # thông báo cho tab Sản phẩm
             code = dlg.ed_code.text().strip()
             pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
             if pid:
@@ -471,7 +511,6 @@ class BacklogBoard(QWidget):
             self.db.remove_products_from_collection(ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-        # chỉ cập nhật badge backlog, không reload toàn bộ
         self._update_backlog_title()
 
     def _create_collection_from_backlog(self):
@@ -483,7 +522,6 @@ class BacklogBoard(QWidget):
         name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
         if not ok2 or not name.strip(): return
         try:
-            # create collection
             self.db.exec_proc("usp_collection_create", [code.strip(), name.strip()])
             coll = self.db.query("SELECT TOP 1 id FROM dbo.collections WHERE code= ?", [code.strip()])
             if not coll:
@@ -503,6 +541,10 @@ class BacklogBoard(QWidget):
                 self._clear_layout(it.layout())
 
     def reload_all(self):
+        # giữ vị trí cuộn trước khi nạp lại (tránh "mất" bộ sưu tập trên cùng)
+        sb = self.scroll.verticalScrollBar()
+        old_val = sb.value() if sb else 0
+
         # reload backlog
         self.lst_backlog.clear()
         rows = self.db.query(
@@ -525,8 +567,9 @@ class BacklogBoard(QWidget):
             self.sections.append(sec)
             self.scroll_lay.addWidget(sec)
         self.scroll_lay.addStretch(1)
-        # ensure scroll visible to bottom when newly added
-        QTimer.singleShot(0, lambda: self.scroll.ensureVisible(0, self._scroll_body.height(), 0, 0))
+
+        # khôi phục vị trí cuộn cũ (không ép cuộn xuống đáy)
+        QTimer.singleShot(0, lambda: (sb and sb.setValue(old_val)))
 
 
 # Backward-compatible alias
