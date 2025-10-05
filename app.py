@@ -11,6 +11,8 @@ from products import ProductListWidget, ProductsManagementWidget
 from bom import BOMWidget
 from inventory import InventoryWidget
 from backlog import CollectionBacklogWidget
+from suppliers import SuppliersWidget
+from timeline import TimelineWidget
 
 ORG = "UngDungDesktop"; APP = "FashionApp"
 
@@ -153,11 +155,15 @@ class MainWindow(QMainWindow):
         self.tab_bom = BOMWidget(self.db)
         self.tab_inventory = InventoryWidget(self.db)
         self.tab_backlog = CollectionBacklogWidget(self.db)
+        self.tab_suppliers = SuppliersWidget(self.db)
+        self.tab_timeline = TimelineWidget(self.db)
         self.tabs.addTab(self.tab_kanban, "📋 Kanban")
         self.tabs.addTab(self.tab_products, "📦 Sản phẩm")
         self.tabs.addTab(self.tab_bom, "BOM")
         self.tabs.addTab(self.tab_inventory, "📊 Tồn kho")
         self.tabs.addTab(self.tab_backlog, "Bộ sưu tập")
+        self.tabs.addTab(self.tab_suppliers, "🏭 Nhà cung cấp")
+        self.tabs.addTab(self.tab_timeline, "📅 Tiến độ")
         # Set stable object names for tabs to persist their order
         try:
             for i in range(self.tabs.count()):

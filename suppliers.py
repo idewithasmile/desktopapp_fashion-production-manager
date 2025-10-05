@@ -1,80 +1,129 @@
+from __future__ import annotations
+from typing import Optional
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem,
-                               QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox)
-from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem,
+    QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox, QHeaderView, QAbstractItemView, QLabel
+)
 from db import DatabaseManager
 from common import BUS
 
 class SupplierDialog(QDialog):
-    def __init__(self, db: DatabaseManager, row: dict | None = None):
+    def __init__(self, db: DatabaseManager, row: Optional[dict] = None):
         super().__init__()
         self.db, self.row = db, row
         self.setWindowTitle("Nhà cung cấp")
-        form = QFormLayout(self)
+        lay = QFormLayout(self)
         self.ed_code = QLineEdit(row["supplier_code"] if row else "")
         self.ed_name = QLineEdit(row["supplier_name"] if row else "")
-        self.ed_phone= QLineEdit(row.get("phone","") if row else "")
-        self.ed_email= QLineEdit(row.get("email","") if row else "")
-        self.ed_addr = QLineEdit(row.get("address","") if row else "")
-        form.addRow("Mã:", self.ed_code); form.addRow("Tên:", self.ed_name)
-        form.addRow("Điện thoại:", self.ed_phone); form.addRow("Email:", self.ed_email); form.addRow("Địa chỉ:", self.ed_addr)
-        btns = QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); form.addRow(btns)
-        btns.accepted.connect(self._save); btns.rejected.connect(self.reject)
-    def _save(self):
-        code=self.ed_code.text().strip(); name=self.ed_name.text().strip()
-        if not code or not name: QMessageBox.warning(self,"Thiếu","Mã/Tên bắt buộc"); return
-        self.db.supplier_upsert(self.row["id"] if self.row else None, code, name,
-                                self.ed_phone.text().strip() or None,
-                                self.ed_email.text().strip() or None,
-                                self.ed_addr.text().strip() or None)
-        self.accept()
+        self.ed_phone = QLineEdit(row.get("phone", "") if row else "")
+        self.ed_email = QLineEdit(row.get("email", "") if row else "")
+        self.ed_addr  = QLineEdit(row.get("address", "") if row else "")
+        lay.addRow("Mã", self.ed_code)
+        lay.addRow("Tên", self.ed_name)
+        lay.addRow("Điện thoại", self.ed_phone)
+        lay.addRow("Email", self.ed_email)
+        lay.addRow("Địa chỉ", self.ed_addr)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self)
+        btns.accepted.connect(self.accept); btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
 
-class SupplierManager(QWidget):
+    def data(self) -> dict:
+        return dict(
+            id=(self.row.get("id") if self.row else None),
+            supplier_code=self.ed_code.text().strip(),
+            supplier_name=self.ed_name.text().strip(),
+            phone=self.ed_phone.text().strip() or None,
+            email=self.ed_email.text().strip() or None,
+            address=self.ed_addr.text().strip() or None
+        )
+
+class SuppliersWidget(QWidget):
     def __init__(self, db: DatabaseManager):
-        super().__init__(); self.db=db
+        super().__init__(); self.db = db
+        self._ui(); self.reload()
+        try: BUS.data_changed.connect(self._on_bus)
+        except Exception: pass
+
+    def _ui(self):
         lay = QVBoxLayout(self)
-        bar = QHBoxLayout(); 
-        btn_new=QPushButton("+ Thêm"); btn_new.clicked.connect(self._add)
-        btn_del=QPushButton("Xóa");    btn_del.clicked.connect(self._del)
-        btn_ref=QPushButton("Làm mới");btn_ref.clicked.connect(self.reload)
-        bar.addWidget(btn_new); bar.addWidget(btn_del); bar.addStretch(1); bar.addWidget(btn_ref); lay.addLayout(bar)
-        self.tbl=QTableWidget(0,5); self.tbl.setHorizontalHeaderLabels(["Mã","Tên","Điện thoại","Email","Địa chỉ"])
-        self.tbl.setSelectionBehavior(self.tbl.SelectRows); self.tbl.setEditTriggers(self.tbl.NoEditTriggers)
-        self.tbl.doubleClicked.connect(self._edit)
-        lay.addWidget(self.tbl)
-        BUS.data_changed.connect(lambda *_: self.reload())
-        self.reload()
-    def _row(self,i): 
-        return {"id": int(self.tbl.item(i,0).data(Qt.UserRole)),
-                "supplier_code": self.tbl.item(i,0).text(),
-                "supplier_name": self.tbl.item(i,1).text(),
-                "phone": self.tbl.item(i,2).text(), "email": self.tbl.item(i,3).text(),
-                "address": self.tbl.item(i,4).text()}
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Nhà cung cấp")); top.addStretch(1)
+        self.btn_add = QPushButton("Thêm"); self.btn_edit = QPushButton("Sửa"); self.btn_del = QPushButton("Xóa"); self.btn_reload = QPushButton("Làm mới")
+        for b in (self.btn_add, self.btn_edit, self.btn_del, self.btn_reload): top.addWidget(b)
+        lay.addLayout(top)
+
+        self.tbl = QTableWidget(0, 5, self)
+        self.tbl.setHorizontalHeaderLabels(["ID","Mã","Tên","Điện thoại","Email/Địa chỉ"])
+        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.verticalHeader().setVisible(False)
+        lay.addWidget(self.tbl, 1)
+
+        self.btn_add.clicked.connect(self._add)
+        self.btn_edit.clicked.connect(self._edit)
+        self.btn_del.clicked.connect(self._del)
+        self.btn_reload.clicked.connect(self.reload)
+
+    def _on_bus(self, entity, action, ids, fields):
+        if entity == "suppliers":
+            self.reload()
+
+    def _row(self, r: int) -> dict:
+        return dict(
+            id=int(self.tbl.item(r,0).data(Qt.UserRole)),
+            supplier_code=self.tbl.item(r,1).text(),
+            supplier_name=self.tbl.item(r,2).text(),
+            phone=self.tbl.item(r,3).text(),
+            email=None, address=None
+        )
+
     def reload(self):
-        rows=self.db.list_suppliers()
+        rows = self.db.list_suppliers()
         self.tbl.setRowCount(len(rows))
-        for i,r in enumerate(rows):
-            def cell(text):
-                it=QTableWidgetItem(text or ""); it.setData(Qt.UserRole,int(r["id"])); return it
-            self.tbl.setItem(i,0,cell(r["supplier_code"]))
-            self.tbl.setItem(i,1,QTableWidgetItem(r["supplier_name"]))
-            self.tbl.setItem(i,2,QTableWidgetItem(r.get("phone","") or ""))
-            self.tbl.setItem(i,3,QTableWidgetItem(r.get("email","") or ""))
-            self.tbl.setItem(i,4,QTableWidgetItem(r.get("address","") or ""))
-        self.tbl.resizeColumnsToContents()
+        for i, r in enumerate(rows):
+            id_item = QTableWidgetItem(str(r["id"])); id_item.setData(Qt.UserRole, int(r["id"]))
+            self.tbl.setItem(i, 0, id_item)
+            self.tbl.setItem(i, 1, QTableWidgetItem(r.get("supplier_code","")))
+            self.tbl.setItem(i, 2, QTableWidgetItem(r.get("supplier_name","")))
+            self.tbl.setItem(i, 3, QTableWidgetItem(r.get("phone","") or ""))
+            email_addr = " / ".join([x for x in [r.get("email","") or "", r.get("address","") or ""] if x])
+            self.tbl.setItem(i, 4, QTableWidgetItem(email_addr))
+        self.tbl.resizeRowsToContents()
+
     def _add(self):
-        dlg=SupplierDialog(self.db); 
-        if dlg.exec(): self.reload()
+        dlg = SupplierDialog(self.db)
+        if dlg.exec():
+            d = dlg.data()
+            try:
+                self.db.supplier_upsert(None, d["supplier_code"], d["supplier_name"], d["phone"], d["email"], d["address"])
+                BUS.data_changed.emit("suppliers","upsert",[],{})
+                self.reload()
+            except Exception as e:
+                QMessageBox.critical(self,"Lỗi",str(e))
+
     def _edit(self):
-        i=self.tbl.currentRow(); 
-        if i<0: return
-        dlg=SupplierDialog(self.db, self._row(i))
-        if dlg.exec(): self.reload()
+        r = self.tbl.currentRow()
+        if r < 0: return
+        dlg = SupplierDialog(self.db, self._row(r))
+        if dlg.exec():
+            d = dlg.data()
+            try:
+                self.db.supplier_upsert(int(d["id"]), d["supplier_code"], d["supplier_name"], d["phone"], d["email"], d["address"])
+                BUS.data_changed.emit("suppliers","upsert",[int(d["id"])],{})
+                self.reload()
+            except Exception as e:
+                QMessageBox.critical(self,"Lỗi",str(e))
+
     def _del(self):
-        i=self.tbl.currentRow(); 
-        if i<0: return
-        rid=int(self.tbl.item(i,0).data(Qt.UserRole))
-        from PySide6.QtWidgets import QMessageBox
-        if QMessageBox.question(self,"Xóa","Xóa nhà cung cấp đang chọn?")==QMessageBox.Yes:
-            try: self.db.supplier_delete(rid); self.reload()
-            except Exception as e: QMessageBox.critical(self,"Lỗi",str(e)) 
+        r = self.tbl.currentRow()
+        if r < 0: return
+        rid = int(self.tbl.item(r,0).data(Qt.UserRole))
+        if QMessageBox.question(self,"Xóa","Xóa nhà cung cấp đã chọn?")==QMessageBox.Yes:
+            try:
+                self.db.supplier_delete(rid)
+                BUS.data_changed.emit("suppliers","delete",[rid],{})
+                self.reload()
+            except Exception as e:
+                QMessageBox.critical(self,"Lỗi",str(e))

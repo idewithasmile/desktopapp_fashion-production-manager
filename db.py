@@ -263,18 +263,60 @@ class DatabaseManager:
         sql = "SELECT * FROM dbo.v_product_onhand"
         return self.query(sql if warehouse_id is None else sql+" WHERE warehouse_id=?", [warehouse_id] if warehouse_id is not None else [])
 
-    def material_moves(self, material_code: str | None = None, warehouse_id: int | None = None):
+    def material_moves(self, material_code: str | None = None, warehouse_id: int | None = None, top: int = 500):
         where, p = [], []
-        if material_code: where.append("material_code=?"); p.append(material_code)
-        if warehouse_id: where.append("warehouse_id=?");   p.append(warehouse_id)
-        sql = "SELECT TOP 500 * FROM dbo.material_moves " + ("WHERE " + " AND ".join(where) if where else "") + " ORDER BY moved_at DESC"
+        if material_code:
+            where.append("m2.material_code=?"); p.append(material_code)
+        if warehouse_id:
+            where.append("mv.warehouse_id=?"); p.append(warehouse_id)
+        sql = f"""
+        SELECT TOP {top}
+               mv.id,
+               m2.material_code,
+               m2.material_name,
+               w.name AS warehouse_name,
+               mv.warehouse_id,
+               mv.qty,
+               mv.unit_cost,
+               mv.ref_type,
+               mv.ref_id,
+               mv.work_order_id,
+               mv.note,
+               mv.move_dt AS moved_at
+        FROM dbo.material_moves mv
+        JOIN dbo.materials m2   ON m2.id=mv.material_id
+        JOIN dbo.warehouses w   ON w.id=mv.warehouse_id
+        {"WHERE " + " AND ".join(where) if where else ""}
+        ORDER BY mv.move_dt DESC, mv.id DESC
+        """
         return self.query(sql, p)
 
-    def product_moves(self, product_code: str | None = None, warehouse_id: int | None = None):
+    def product_moves(self, product_code: str | None = None, warehouse_id: int | None = None, top: int = 500):
         where, p = [], []
-        if product_code: where.append("product_code=?"); p.append(product_code)
-        if warehouse_id: where.append("warehouse_id=?"); p.append(warehouse_id)
-        sql = "SELECT TOP 500 * FROM dbo.product_moves " + ("WHERE " + " AND ".join(where) if where else "") + " ORDER BY moved_at DESC"
+        if product_code:
+            where.append("p.product_code=?"); p.append(product_code)
+        if warehouse_id:
+            where.append("mv.warehouse_id=?"); p.append(warehouse_id)
+        sql = f"""
+        SELECT TOP {top}
+               mv.id,
+               p.product_code,
+               p.product_name,
+               w.name AS warehouse_name,
+               mv.warehouse_id,
+               mv.qty,
+               mv.unit_price,
+               mv.ref_type,
+               mv.ref_id,
+               mv.work_order_id,
+               mv.note,
+               mv.move_dt AS moved_at
+        FROM dbo.product_moves mv
+        JOIN dbo.products   p ON p.id=mv.product_id
+        JOIN dbo.warehouses w ON w.id=mv.warehouse_id
+        {"WHERE " + " AND ".join(where) if where else ""}
+        ORDER BY mv.move_dt DESC, mv.id DESC
+        """
         return self.query(sql, p)
 
     def list_products_basic(self):
