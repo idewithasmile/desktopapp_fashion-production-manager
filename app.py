@@ -2,7 +2,7 @@ import sys, ctypes, os
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, QInputDialog, QSizePolicy)
-from PySide6.QtGui import QFont, QAction, QIcon, QGuiApplication
+from PySide6.QtGui import QFont, QAction, QIcon, QGuiApplication, QPixmap
 from common import PREFS, apply_theme, BUS
 from settings import build_connection_string, get_theme
 from db import DatabaseManager
@@ -26,7 +26,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(asset_path("icon.png")))
         except Exception:
             pass
-        self._ui(); self._connect_db(); self._tabs(); self._add_settings_menu();
+        self._ui(); self._connect_db(); self._tabs();
         PREFS.changed.connect(self._on_pref_changed)
         BUS.data_changed.connect(self._on_data_changed)
         self.windowRescaled.connect(self._on_window_rescaled)
@@ -56,10 +56,28 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Sẵn sàng")
 
     def _add_settings_menu(self):
-        m = self.menuBar().addMenu("Cài đặt")
-        act = QAction("Tùy chỉnh giao diện…", self)
-        act.triggered.connect(self._open_settings)
-        m.addAction(act)
+        return
+
+    # cấu hình kích thước mong muốn
+    LOGO_H = 44   # tăng nữa thì đổi số này, ví dụ 56
+
+    def _add_brand_logo(self):
+        box = QWidget(self)
+        lay = QHBoxLayout(box); lay.setContentsMargins(0, 0, 10, 0); lay.setSpacing(0)
+
+        lbl = QLabel(box)
+        pm = QPixmap(os.path.join(os.path.dirname(__file__), "logo.png"))
+        if pm.isNull(): pm = QPixmap("logo.png")
+        if not pm.isNull():
+            lbl.setPixmap(pm.scaledToHeight(self.LOGO_H, Qt.SmoothTransformation))
+            lay.addWidget(lbl)
+
+            # đảm bảo không bị cắt: nâng chiều cao thanh tab theo logo
+            tb = self.tabs.tabBar()
+            tb.setStyleSheet(f"QTabBar::tab {{ min-height: {self.LOGO_H}px; }}")
+            box.setFixedHeight(self.LOGO_H + 4)
+
+            self.tabs.setCornerWidget(box, Qt.TopRightCorner)
 
     def _open_settings(self):
         dlg = SettingsDialog(self)
@@ -175,6 +193,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         BUS.data_changed.connect(self._on_data_changed)
+        self._add_brand_logo()
 
     def _tab_order_key(self):
         return "ui.tab_order.v1"
@@ -258,7 +277,6 @@ if __name__ == "__main__":
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VN.FashionPM")
         except Exception:
             pass
-    app.setStyle("Fusion")
     apply_theme(app, PREFS.get("theme"))  # đã chuẩn hoá tại Prefs.get
     w = MainWindow(); w.show()
     sys.exit(app.exec())

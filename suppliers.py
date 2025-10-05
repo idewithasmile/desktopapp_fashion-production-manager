@@ -3,7 +3,7 @@ from typing import Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem,
-    QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox, QHeaderView, QAbstractItemView, QLabel
+    QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox, QHeaderView, QAbstractItemView, QLabel, QMenu
 )
 from db import DatabaseManager
 from common import BUS
@@ -65,6 +65,17 @@ class SuppliersWidget(QWidget):
         self.btn_edit.clicked.connect(self._edit)
         self.btn_del.clicked.connect(self._del)
         self.btn_reload.clicked.connect(self.reload)
+        
+        # ẩn nút Sửa/Xóa trên thanh trên cùng
+        try:
+            self.btn_edit.hide();  self.btn_edit.setParent(None);  self.btn_edit.deleteLater()
+            self.btn_del.hide(); self.btn_del.setParent(None); self.btn_del.deleteLater()
+        except Exception:
+            pass
+            
+        # thêm menu chuột phải cho bảng
+        self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl.customContextMenuRequested.connect(self._supplier_menu)
 
     def _on_bus(self, entity, action, ids, fields):
         if entity == "suppliers":
@@ -127,3 +138,27 @@ class SuppliersWidget(QWidget):
                 self.reload()
             except Exception as e:
                 QMessageBox.critical(self,"Lỗi",str(e))
+
+    def _supplier_menu(self, pos):
+        view = self.tbl
+        idx = view.indexAt(pos)
+        if not idx.isValid():
+            return
+        # chọn dòng đang bấm
+        try:
+            view.selectRow(idx.row())
+        except Exception:
+            pass
+
+        m = QMenu(view)
+        a_edit   = m.addAction("Sửa nhà cung cấp")
+        a_delete = m.addAction("Xóa nhà cung cấp")
+        act = m.exec(view.viewport().mapToGlobal(pos))
+
+        if act == a_edit:
+            # gọi hàm có sẵn để sửa (giữ logic cũ chọn dòng hiện tại)
+            if hasattr(self, "_edit"):
+                self._edit()
+        elif act == a_delete:
+            if hasattr(self, "_del"):
+                self._del()
