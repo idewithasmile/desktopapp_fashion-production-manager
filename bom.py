@@ -1,13 +1,61 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QMessageBox, QInputDialog, QAbstractItemView, QLineEdit, QStyledItemDelegate
+    QMessageBox, QInputDialog, QAbstractItemView, QLineEdit, QStyledItemDelegate, QDoubleSpinBox, QSplitter
 )
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QDoubleValidator
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QStringListModel, QTimer
 from db import DatabaseManager
 from common import PREFS, BUS
 
 HEADERS = ["Mã NVL","Tên NVL","Loại","Đơn vị","Định mức x1","% hao hụt","Vải chính"]
+
+class MaterialDelegate(QStyledItemDelegate):
+    def __init__(self, parent, codes: list[str]):
+        super().__init__(parent)
+        self.codes = codes
+        self.model = QStringListModel(self.codes)
+
+    def createEditor(self, parent, option, index):
+        cb = QComboBox(parent)
+        cb.setEditable(True)
+        cb.setInsertPolicy(QComboBox.NoInsert)
+        cb.setMaxVisibleItems(20)
+        # completer
+        comp = cb.completer()
+        comp.setModel(self.model)
+        comp.setCaseSensitivity(Qt.CaseInsensitive)
+        # items
+        cb.addItems(self.codes)
+        return cb
+
+    def setEditorData(self, editor, index):
+        val = (index.data() or "").strip()
+        i = editor.findText(val)
+        editor.setCurrentIndex(i if i >= 0 else 0)
+        editor.lineEdit().selectAll()
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentText().strip(), Qt.EditRole)
+
+class DoubleSpinDelegate(QStyledItemDelegate):
+    def __init__(self, minimum, maximum, step, decimals):
+        super().__init__()
+        self.minimum = minimum; self.maximum = maximum
+        self.step = step; self.decimals = decimals
+    def createEditor(self, parent, option, index):
+        sp = QDoubleSpinBox(parent)
+        sp.setRange(self.minimum, self.maximum)
+        sp.setSingleStep(self.step)
+        sp.setDecimals(self.decimals)
+        sp.setAlignment(Qt.AlignRight)
+        return sp
+    def setEditorData(self, editor, index):
+        try:
+            editor.setValue(float(index.data() or 0))
+        except Exception:
+            editor.setValue(0.0)
+    def setModelData(self, editor, model, index):
+        model.setData(index, f"{editor.value():.{self.decimals}f}", Qt.EditRole)
 
 class _DecimalDelegate(QStyledItemDelegate):
     def __init__(self, decimals: int, parent=None):
@@ -54,6 +102,17 @@ class BOMWidget(QWidget):
         row.addWidget(QLabel("Sản phẩm:"))
         self.cb = QComboBox(); self.cb.currentTextChanged.connect(self._on_pick_product)
         row.addWidget(self.cb, 1)
+        self.spn_qty = QDoubleSpinBox(); self.spn_qty.setRange(0, 1_000_000_000); self.spn_qty.setDecimals(0)
+        self.spn_qty.setValue(int(PREFS.get("demand_qty_default", default=100, typ=int)))
+        self.spn_qty.valueChanged.connect(self._update_summary)
+        row.addWidget(QLabel("SL sp:")); row.addWidget(self.spn_qty)
+
+        self.spn_buf = QDoubleSpinBox(); self.spn_buf.setRange(0.0, 100.0); self.spn_buf.setDecimals(1)
+        self.spn_buf.setSuffix(" %")
+        self.spn_buf.setValue(float(PREFS.get("demand_buffer_pct", default=2.0)))
+        self.spn_buf.valueChanged.connect(lambda v: (PREFS.set("demand_buffer_pct", v), self._update_summary()))
+        row.addWidget(QLabel("Dư %:")); row.addWidget(self.spn_buf)
+        
         self.lbl_ver = QLabel("BOM: –"); self.lbl_ver.setStyleSheet("color:#555;")
         row.addWidget(self.lbl_ver)
 
@@ -76,22 +135,50 @@ class BOMWidget(QWidget):
         # bảng BOM
         self.tbl = QTableWidget(); self.tbl.setColumnCount(len(HEADERS))
         self.tbl.setHorizontalHeaderLabels(HEADERS)
+        self.tbl.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tbl.itemChanged.connect(self._on_tbl_changed)
-        self.tbl.setItemDelegateForColumn(0, _MaterialCodeDelegate([], self))
-        self.tbl.setItemDelegateForColumn(4, _DecimalDelegate(4, self))
-        self.tbl.setItemDelegateForColumn(5, _DecimalDelegate(2, self))
-        lay.addWidget(self.tbl)
 
+        # dữ liệu NVL cho combobox mã
+        mats = self.db.list_materials()  # SELECT id, material_code, material_name ...
+        codes = [m["material_code"] for m in mats]
+        self.tbl.setItemDelegateForColumn(0, MaterialDelegate(self.tbl, codes))
+        # spinbox cho định mức và % hao hụt
+        self.tbl.setItemDelegateForColumn(4, DoubleSpinDelegate(0, 999999, 0.01, 4))
+        self.tbl.setItemDelegateForColumn(5, DoubleSpinDelegate(0, 100, 0.1, 2))
+
+        # gợi ý nhập
+        self.tbl.setToolTip("Cột 'Mã NVL' bấm đúp để chọn từ danh mục. 'Định mức x1' và '% hao hụt' nhập bằng số.")
+        
         # menu ngữ cảnh
         self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tbl.customContextMenuRequested.connect(self._ctx)
 
         # tổng hợp
-        lay.addWidget(QLabel("Tổng hợp nhu cầu NVL"))
         self.sum = QTableWidget(); self.sum.setColumnCount(4)
         self.sum.setHorizontalHeaderLabels(["Tên NVL","Đơn vị","Định mức x1","Nhu cầu (1000 sp)"])
-        lay.addWidget(self.sum)
+        self._update_summary_header()
+        
+        # panel phải: tổng hợp nhu cầu
+        self.tbl_summary = QWidget()
+        sum_lay = QVBoxLayout(self.tbl_summary)
+        sum_lay.addWidget(QLabel("Tổng hợp nhu cầu NVL"))
+        sum_lay.addWidget(self.sum)
+
+        # splitter dọc
+        sp = QSplitter(Qt.Vertical, self)
+        sp.setChildrenCollapsible(False)
+        sp.setHandleWidth(6)
+        sp.addWidget(self.tbl)   # trên: bảng BOM
+        sp.addWidget(self.tbl_summary)  # dưới: Tổng hợp nhu cầu
+        sp.setStretchFactor(0, 3)
+        sp.setStretchFactor(1, 2)
+        lay.addWidget(sp)
+        
+        # Đặt tỷ lệ splitter theo chiều cao
+        QTimer.singleShot(0, lambda: sp.setSizes([int(self.height()*0.62), int(self.height()*0.38)]))
 
     def _ctx(self, pos):
         from PySide6.QtWidgets import QMenu, QInputDialog
@@ -101,7 +188,7 @@ class BOMWidget(QWidget):
             code,ok=QInputDialog.getText(self,"Nhập mã NVL","Mã:")
             if not ok or not code.strip(): return
             r=self.tbl.rowCount(); self.tbl.insertRow(r)
-            self._set_row(r, code.strip(), "", "", "", 1.0, 0.0, False)
+            self._set_row(r, code.strip(), "", "", "", 1.0000, 0.00, False)
 
     # ===== data loaders
     def _load_products(self):
@@ -117,15 +204,30 @@ class BOMWidget(QWidget):
         for m in self.db.list_materials():
             self._materials[m["material_code"]] = m; codes.append(m["material_code"])
         dlg = self.tbl.itemDelegateForColumn(0)
-        if isinstance(dlg, _MaterialCodeDelegate):
-            from PySide6.QtWidgets import QCompleter
-            dlg.codes = codes; dlg.comp = QCompleter(codes); dlg.comp.setCaseSensitivity(Qt.CaseInsensitive)
+        if isinstance(dlg, MaterialDelegate):
+            dlg.codes = codes; dlg.model = QStringListModel(codes)
 
     def _on_pick_product(self):
         code = self.cb.currentData()
         if not code: return
         self._edit_mode = False; self._edit_version = None
         self._load_bom(code)
+        
+        try:
+            q = self.db.query("""
+                SELECT TOP 1 w.planned_qty
+                FROM dbo.work_orders w
+                JOIN dbo.products p ON p.id = w.product_id
+                WHERE p.product_code=?
+                ORDER BY w.created_at DESC
+            """, [code])
+            if q and q[0].get("planned_qty") is not None:
+                self.spn_qty.blockSignals(True)
+                self.spn_qty.setValue(float(q[0]["planned_qty"]))
+                self.spn_qty.blockSignals(False)
+        except Exception:
+            pass
+        self._update_summary()
 
     def _load_bom(self, code: str):
         rows = self.db.product_bom(code)
@@ -179,7 +281,7 @@ class BOMWidget(QWidget):
     def _add_line(self):
         r = self.tbl.rowCount()
         self.tbl.insertRow(r)
-        self._set_row(r, "", "", "", "", 0.0, 0.0, False)
+        self._set_row(r, "", "", "", "", 1.0000, 0.00, False)
 
     def _del_lines(self):
         sel = sorted({i.row() for i in self.tbl.selectedIndexes()}, reverse=True)
@@ -289,24 +391,38 @@ class BOMWidget(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
 
+    def _update_summary_header(self):
+        sl = int(self.spn_qty.value()) if hasattr(self, "spn_qty") else 0
+        buf = float(self.spn_buf.value()) if hasattr(self, "spn_buf") else 0.0
+        self.sum.setHorizontalHeaderLabels(["Tên NVL","Đơn vị","Đ định mức x1", f"Nhu cầu (SL={sl}, dư {buf:.1f}%)"])
+
     def _update_summary(self):
         rows = []
+        qty_sp = float(self.spn_qty.value()) if hasattr(self, "spn_qty") else 0.0
+        buf_pct = float(self.spn_buf.value())/100.0 if hasattr(self, "spn_buf") else 0.0
+        eff_qty = qty_sp * (1.0 + buf_pct)
+
         for r in range(self.tbl.rowCount()):
             try:
-                code = self.tbl.item(r, 0).text().strip()
-                per = float(self.tbl.item(r, 4).text() or "0")
-                wast = float(self.tbl.item(r, 5).text() or "0")
+                code = (self.tbl.item(r, 0).text() or "").strip()
                 if not code: continue
+                per  = float(self.tbl.item(r, 4).text() or "0")
+                wast = float(self.tbl.item(r, 5).text() or "0") / 100.0
                 m = self.db.material_by_code(code)
                 if not m: continue
-                rows.append([m.get("material_name",""), m.get("unit",""), per, per * 1000 * (1 + wast/100.0)])
+                need = per * eff_qty * (1.0 + wast)
+                rows.append([m.get("material_name",""), m.get("unit",""), per, round(need, 4)])
             except Exception:
                 continue
+
+        self.sum.blockSignals(True)
         self.sum.setRowCount(len(rows))
         for i, r in enumerate(rows):
             for j, c in enumerate(r):
                 self.sum.setItem(i, j, QTableWidgetItem(str(c)))
+        self.sum.blockSignals(False)
         self.sum.resizeColumnsToContents()
+        self._update_summary_header()
 
     def _on_prefs_changed(self, k, v):
         if k == "density":

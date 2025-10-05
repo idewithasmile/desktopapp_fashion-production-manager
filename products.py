@@ -14,6 +14,10 @@ from models import ProductInfo
 from common import STATUSES, PREFS, BUS, STATUS_COLORS as _STATUS_COLORS_BASE, scale_into_box, pm_from_blob_safe
 from mimetypes import guess_type
 import io, unicodedata, os
+try:
+    import xlsxwriter
+except ImportError:
+    xlsxwriter = None
 
 # Item tiến độ để sort theo số, không dùng setSortRole
 class ProgItem(QTableWidgetItem):
@@ -542,15 +546,15 @@ class ProductsManagementWidget(QWidget):
         self.dt_from = QDateEdit(calendarPopup=True); self.dt_from.setDisplayFormat("yyyy-MM-dd")
         self.dt_to = QDateEdit(calendarPopup=True); self.dt_to.setDisplayFormat("yyyy-MM-dd")
         self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
-        # chỉ còn nút Xóa lọc + View + Export/Import Excel
+        # chỉ còn nút Xóa lọc + View + Export/Thêm sản phẩm
         self.btn_reset = QPushButton("Xóa lọc")
         self.btn_export_xlsx = QPushButton("Export Excel")
-        self.btn_import_xlsx = QPushButton("Import Excel")
+        self.btn_add_product = QPushButton("Thêm sản phẩm")
         self.btn_view_toggle = QPushButton("Grid/List")
         for w in [self.txt_kw, self.cmb_status, self.cmb_coll, self.cmb_sprint,
                   self.sp_min, self.sp_max, self.dt_from, self.dt_to,
                   self.btn_reset, self.btn_view_toggle,
-                  self.btn_export_xlsx, self.btn_import_xlsx]:
+                  self.btn_export_xlsx, self.btn_add_product]:
             f.addWidget(w)
         root.addLayout(f)
 
@@ -598,7 +602,7 @@ class ProductsManagementWidget(QWidget):
         # events
         self.btn_reset.clicked.connect(self.reset_filters)
         self.btn_export_xlsx.clicked.connect(self.export_excel)
-        self.btn_import_xlsx.clicked.connect(self.import_excel)
+        self.btn_add_product.clicked.connect(self._add_product)
         self.btn_view_toggle.clicked.connect(self.toggle_view)
         # TỰ ĐỘNG LỌC khi thay đổi bất cứ điều kiện nào
         self._setup_auto_filter()
@@ -778,68 +782,79 @@ class ProductsManagementWidget(QWidget):
         ProductFormDialog(self.db, pid=pid, read_only=True, parent=self).exec()
 
     def export_excel(self):
-        try:
-            import pandas as pd
-        except ImportError:
-            QMessageBox.warning(self, "", "Cần pandas"); return
-        path, _ = QFileDialog.getSaveFileName(self, "Lưu Excel", "", "Excel (*.xlsx)")
-        if not path: return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Xuất Excel",
+            f"san_pham_{QDate.currentDate().toString('yyyyMMdd')}.xlsx",
+            "Excel (*.xlsx)"
+        )
+        if not path:
+            return
+        if xlsxwriter is None:
+            QMessageBox.warning(self, "Thiếu thư viện", "Cần cài: pip install xlsxwriter")
+            return
 
-        headers = [
-            "TÊN MÃ NA", "Tên", "Hình ảnh", "Số lượng sx",
-            "Tên vải", "Nhà cung cấp vải",
-            "Định mức x1", "Định mức sx", "Vải gửi xưởng", "NPL", "Tên xưởng sx"
-        ]
+        wb = xlsxwriter.Workbook(path)
+        ws = wb.add_worksheet("SanPham")
 
-        shown_codes = []
-        for r in range(self.tbl.rowCount()):
-            it = self.tbl.item(r, 1)
-            if it: shown_codes.append(it.text().strip())
+        # formats
+        f_hdr = wb.add_format({"bold": True, "bg_color": "#F2F2F2", "border": 1})
+        f_txt = wb.add_format({"border": 1})
+        f_num = wb.add_format({"border": 1, "num_format": "0.00"})
+        f_pct = wb.add_format({"border": 1, "num_format": "0%"})
 
-        krows = self.db.kanban_products()
-        by_code = {str(r.get("product_code") or "").strip(): r for r in krows}
+        # headers theo bảng đang hiển thị
+        cols = self.tbl.columnCount()
+        headers = [(self.tbl.horizontalHeaderItem(c).text() if self.tbl.horizontalHeaderItem(c) else f"C{c+1}") for c in range(cols)]
+        for j, h in enumerate(headers):
+            ws.write(0, j, h, f_hdr)
 
-        rows, images = [], []
-        for code in shown_codes:
-            kr = by_code.get(code, {})
-            name = kr.get("product_name") or ""
-            img_bytes = kr.get("image_data")
-            prod_qty = kr.get("production_qty") or 0
-            per_unit = kr.get("per_unit_qty") or 0.0
-            dinh_muc_sx = (per_unit or 0.0) * (prod_qty or 0)
-            vai_gui_xuong = dinh_muc_sx
+        # data
+        rows = self.tbl.rowCount()
+        max_len = [len(h) for h in headers]
+        for i in range(rows):
+            for j in range(cols):
+                it = self.tbl.item(i, j)
+                val = "" if it is None else it.text()
 
-            rows.append({
-                "TÊN MÃ NA": code,
-                "Tên": name,
-                "Hình ảnh": "",
-                "Số lượng sx": prod_qty,
-                "Tên vải": kr.get("main_fabric") or "",
-                "Nhà cung cấp vải": kr.get("fabric_supplier_name") or "",
-                "Định mức x1": per_unit,
-                "Định mức sx": dinh_muc_sx,
-                "Vải gửi xưởng": vai_gui_xuong,
-                "NPL": "",
-                "Tên xưởng sx": kr.get("factory_name") or "",
-            })
-            images.append(img_bytes)
+                # cố gắng ghi số hoặc %
+                fmt = f_txt
+                out = val
+                wrote_num = False
+                try:
+                    if isinstance(val, str) and val.strip().endswith("%"):
+                        out = float(val.strip().rstrip("%")) / 100.0
+                        fmt = f_pct
+                        wrote_num = True
+                    else:
+                        out = float(val.replace(",", ""))  # hỗ trợ số có dấu phẩy
+                        fmt = f_num
+                        wrote_num = True
+                except Exception:
+                    pass
 
-        writer = pd.ExcelWriter(path, engine="xlsxwriter")
-        df = pd.DataFrame(rows, columns=headers)
-        df.to_excel(writer, sheet_name="Products", index=False)
-        ws = writer.sheets["Products"]
-        ws.set_column(0, 0, 18)
-        ws.set_column(1, 1, 26)
-        ws.set_column(2, 2, 18)
-        ws.set_column(3, 10, 18)
+                ws.write(i + 1, j, out, fmt)
+                max_len[j] = max(max_len[j], len(str(val if not wrote_num else out)))
 
-        img_col = headers.index("Hình ảnh")
-        for i, b in enumerate(images):
-            if not b:
-                continue
-            bio = io.BytesIO(b)
-            ws.insert_image(i + 1, img_col, "", {"image_data": bio, "x_scale": 0.6, "y_scale": 0.6})
-        writer.close()
+        # width
+        for j, w in enumerate(max_len):
+            ws.set_column(j, j, min(60, w + 2))
+
+        wb.close()
+        QMessageBox.information(self, "Hoàn tất", f"Đã xuất: {path}")
+
+    def _add_product(self):
+        dlg = ProductDialog(self.db)  # <-- KHÔNG truyền parent
+        if dlg.exec() == QDialog.Accepted:  # <-- dùng QDialog.Accepted
+            try:
+                code = dlg.ed_code.text().strip()
+            except Exception:
+                code = None
+            self.search()  # reload ngay danh sách
+            if code:
+                try:
+                    BUS.data_changed.emit("products", "upsert", [], {"code": code})
+                except Exception:
+                    pass
 
     def import_excel(self):
         try:
