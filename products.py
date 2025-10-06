@@ -1,10 +1,11 @@
 from typing import Optional
-from PySide6.QtCore import Qt, QSize, QDate, QTimer
+from PySide6.QtCore import Qt, QSize, QDate, QTimer, QObject, QEvent
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
     QDoubleSpinBox, QInputDialog, QMenu, QHeaderView, QTabWidget, QTextEdit, QDateEdit, QStackedLayout,
-    QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout, QSizePolicy, QAbstractScrollArea
+    QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout, QSizePolicy, QAbstractScrollArea,
+    QAbstractSpinBox, QCalendarWidget
 )
 from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader, QPalette
 from PySide6.QtWidgets import QHeaderView
@@ -18,6 +19,52 @@ try:
     import xlsxwriter
 except ImportError:
     xlsxwriter = None
+
+# Hằng số mặc định cho tiến độ
+PROG_MIN_DEFAULT = 0
+PROG_MAX_DEFAULT = 100
+
+# Hằng số cho QDateEdit
+NULL_DATE = QDate(2000, 1, 1)           # sentinel cho "không lọc"
+RANGE_MIN = QDate.currentDate().addYears(-10)
+RANGE_MAX = QDate.currentDate().addYears(10)
+
+# Helper cho chọn hết khi focus/click
+class _SelectAllFilter(QObject):
+    def eventFilter(self, obj, ev):
+        if ev.type() in (QEvent.FocusIn, QEvent.MouseButtonPress):
+            le = obj if isinstance(obj, QLineEdit) else getattr(obj, "lineEdit", lambda: None)()
+            if le:
+                QTimer.singleShot(0, le.selectAll)  # đảm bảo chọn hết sau khi focus
+        return False
+
+class _CalTodayOnShow(QObject):
+    def __init__(self, de: QDateEdit): super().__init__(); self.de = de
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Show:
+            # nếu đang ở trạng thái rỗng -> chỉ chuyển trang về tháng hiện tại, KHÔNG chọn ngày
+            if self.de.date() == NULL_DATE:
+                today = QDate.currentDate()
+                obj.setCurrentPage(today.year(), today.month())
+        return False
+
+def _setup_fast_date(de: QDateEdit):
+    de.setCalendarPopup(True)
+    de.setDisplayFormat("yyyy-MM-dd")
+    de.setDateRange(RANGE_MIN, RANGE_MAX)
+    de.setMinimumDate(NULL_DATE)              # bắt buộc để dùng specialValueText
+    de.setSpecialValueText("")                # min date hiển thị rỗng
+    de.setDate(NULL_DATE)                     # mặc định = rỗng
+
+    cal = QCalendarWidget()
+    cal.setGridVisible(True)
+    cal.setFirstDayOfWeek(Qt.Monday)
+    cal.setMinimumDate(RANGE_MIN); cal.setMaximumDate(RANGE_MAX)
+    de.setCalendarWidget(cal)
+    # đảm bảo mở đúng tháng hiện tại khi rỗng
+    filt = _CalTodayOnShow(de); cal.installEventFilter(filt)
+    # giữ tham chiếu để filter không bị GC
+    if not hasattr(de, "_cal_filter"): de._cal_filter = filt
 
 # Item tiến độ để sort theo số, không dùng setSortRole
 class ProgItem(QTableWidgetItem):
@@ -539,32 +586,42 @@ class ProductsManagementWidget(QWidget):
         self.cmb_status = QComboBox(); self.cmb_status.addItem("Tất cả", None)
         for code, vi in STATUS_VI.items():
             self.cmb_status.addItem(vi, code)
-        self.cmb_coll = QComboBox(); self.cmb_coll.addItem("Collection: Tất cả", "")
+        self.cmb_coll = QComboBox()
+        self.cmb_coll.setEditable(True)
+        self.cmb_coll.lineEdit().setReadOnly(True)
+        self.cmb_coll.lineEdit().setPlaceholderText("Bộ sưu tập: chưa chọn")
+        self.cmb_coll.setInsertPolicy(QComboBox.NoInsert)
+        # chặn lăn chuột đổi lựa chọn ngoài ý muốn
+        self.cmb_coll.wheelEvent = lambda e: e.ignore()
         self.cmb_sprint = QComboBox(); self.cmb_sprint.addItem("Sprint: Tất cả", "")
         self.sp_min = QSpinBox(); self.sp_min.setRange(0,100); self.sp_min.setPrefix("Tiến độ ≥ "); self.sp_min.setValue(0)
         self.sp_max = QSpinBox(); self.sp_max.setRange(0,100); self.sp_max.setPrefix(" ≤ "); self.sp_max.setValue(100)
-        self.dt_from = QDateEdit(calendarPopup=True); self.dt_from.setDisplayFormat("yyyy-MM-dd")
-        self.dt_to = QDateEdit(calendarPopup=True); self.dt_to.setDisplayFormat("yyyy-MM-dd")
-        self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
-        # chỉ còn nút Xóa lọc + View + Export/Thêm sản phẩm
+        self.dt_from = QDateEdit()
+        self.dt_to = QDateEdit()
+        
+        # Tối ưu QDateEdit và làm "rỗng thật"
+        _setup_fast_date(self.dt_from)
+        _setup_fast_date(self.dt_to)
+        
+        # chỉ còn nút Xóa lọc + View + Export/Import/Thêm sản phẩm
         self.btn_reset = QPushButton("Xóa lọc")
         self.btn_export_xlsx = QPushButton("Export Excel")
+        self.btn_import_xlsx = QPushButton("Import Excel")
         self.btn_add_product = QPushButton("Thêm sản phẩm")
         self.btn_view_toggle = QPushButton("Grid/List")
         for w in [self.txt_kw, self.cmb_status, self.cmb_coll, self.cmb_sprint,
                   self.sp_min, self.sp_max, self.dt_from, self.dt_to,
                   self.btn_reset, self.btn_view_toggle,
-                  self.btn_export_xlsx, self.btn_add_product]:
+                  self.btn_export_xlsx, self.btn_import_xlsx, self.btn_add_product]:
             f.addWidget(w)
         root.addLayout(f)
 
-        # LƯU GIÁ TRỊ MẶC ĐỊNH để biết khi nào đang “có lọc”
+        # LƯU GIÁ TRỊ MẶC ĐỊNH để biết khi nào đang "có lọc"
         self._filter_defaults = {
-            "kw": "",
-            "status_idx": 0, "coll_idx": 0, "sprint_idx": 0,
-            "min": self.sp_min.value(), "max": self.sp_max.value(),
-            "from": self.dt_from.date().toString("yyyy-MM-dd"),
-            "to": self.dt_to.date().toString("yyyy-MM-dd"),
+            "kw": None,
+            "status_idx": 0, "coll_idx": -1, "sprint_idx": 0,
+            "min": PROG_MIN_DEFAULT, "max": PROG_MAX_DEFAULT,
+            "from": None, "to": None,
         }
         # Views
         self.stack = QStackedLayout()
@@ -600,17 +657,274 @@ class ProductsManagementWidget(QWidget):
         self.stack.addWidget(self.tbl); self.stack.addWidget(self.grid)
         root.addLayout(self.stack)
         # events
-        self.btn_reset.clicked.connect(self.reset_filters)
+        self.btn_reset.clicked.connect(self._clear_filters)
         self.btn_export_xlsx.clicked.connect(self.export_excel)
+        self.btn_import_xlsx.clicked.connect(self.import_excel_products)
         self.btn_add_product.clicked.connect(self._add_product)
         self.btn_view_toggle.clicked.connect(self.toggle_view)
         # TỰ ĐỘNG LỌC khi thay đổi bất cứ điều kiện nào
         self._setup_auto_filter()
+        
+        # Gắn select-all filter cho các widget lọc
+        self._install_select_all()
+        self._install_select_all_progress()  # đặc biệt cho 2 ô tiến độ
+        self._wire_filter_state()
+        self._update_clear_button()  # lần đầu, để nút mờ
+        # State mặc định cho so sánh đang lọc
+        try:
+            self._default_state = self._current_state()
+        except Exception:
+            self._default_state = (None, 0, -1, 0, None, None, PROG_MIN_DEFAULT, PROG_MAX_DEFAULT)
+        # chặn chọn collection disabled
+        try:
+            self.cmb_coll.activated.connect(self._on_coll_activated)
+        except Exception:
+            pass
 
     def _on_header_click(self, col: int):
-        order = self._sort_state.get(col, Qt.DescendingOrder if col == self.PROG_COL else Qt.AscendingOrder)
+        order = self._sort_state.get(col, Qt.DescendingOrder if col == self.PROG_COL else Qt.DescendingOrder)
         self.tbl.sortItems(col, order)
         self._sort_state[col] = Qt.AscendingOrder if order == Qt.DescendingOrder else Qt.DescendingOrder
+
+    def _install_select_all(self):
+        from PySide6.QtCore import QObject, QEvent, QTimer
+        class _SelAll(QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() in (QEvent.FocusIn, QEvent.MouseButtonPress):
+                    le = obj.lineEdit() if hasattr(obj, "lineEdit") else None
+                    if le: QTimer.singleShot(0, le.selectAll)
+                return False
+        f = _SelAll()
+        
+        widgets = [
+            getattr(self, "txt_kw", None),
+            getattr(self, "sp_min", None), getattr(self, "sp_max", None),
+            getattr(self, "dt_from", None), getattr(self, "dt_to", None),
+            # hai ô tiến độ, tùy tên bạn dùng:
+            getattr(self, "sp_progress_min", None), getattr(self, "sp_progress_max", None),
+            getattr(self, "sp_tiendo_min", None),  getattr(self, "sp_tiendo_max", None),
+        ]
+        for w in widgets:
+            if not w: continue
+            if isinstance(w, QLineEdit):
+                w.installEventFilter(f)
+                w.returnPressed.connect(self.search)
+                w.editingFinished.connect(self.search)
+            elif isinstance(w, QAbstractSpinBox):
+                le = w.lineEdit()
+                if le:
+                    le.installEventFilter(f)
+                    le.returnPressed.connect(self.search)
+                    le.editingFinished.connect(self.search)
+            elif isinstance(w, QDateEdit):
+                le = w.lineEdit()
+                if le:
+                    le.installEventFilter(f)
+                    le.returnPressed.connect(self.search)
+                    le.editingFinished.connect(self.search)
+        self._select_all_filter = f  # giữ tham chiếu
+        
+        # Đặc biệt cho 2 ô tiến độ
+        for sb in (getattr(self, "sp_progress_min", None), getattr(self, "sp_progress_max", None),
+                   getattr(self, "sp_tiendo_min", None),  getattr(self, "sp_tiendo_max", None)):
+            if sb and sb.lineEdit(): sb.lineEdit().installEventFilter(f)
+            # cập nhật nút khi người dùng gõ số (chưa commit)
+            le = sb.lineEdit() if sb and hasattr(sb, "lineEdit") else None
+            if le:
+                try: le.textChanged.connect(self._update_clear_button)
+                except Exception: pass
+                try: le.editingFinished.connect(self._update_clear_button)
+                except Exception: pass
+        self._sel_all_progress = f
+
+    def _kw_or_none(self, le):
+        return ((le.text() if le else "") or "").strip() or None
+
+    def _date_or_none(self, de: QDateEdit):
+        if not de:
+            return None
+        d = de.date()
+        if not d.isValid() or d == NULL_DATE:
+            return None
+        return d.toString("yyyy-MM-dd")
+
+    def _num_or_none(self, sb):
+        if not sb: return None
+        le = sb.lineEdit() if hasattr(sb, "lineEdit") else None
+        if le and le.text().strip() == "":
+            return None
+        try: return sb.value()
+        except Exception: return None
+
+    def _progress_range(self):
+        sb_min = getattr(self, "sp_min", None) or getattr(self, "sp_progress_min", None) or getattr(self, "sp_tiendo_min", None)
+        sb_max = getattr(self, "sp_max", None) or getattr(self, "sp_progress_max", None) or getattr(self, "sp_tiendo_max", None)
+
+        def read(sb, default):
+            if not sb: return default
+            le = sb.lineEdit() if hasattr(sb, "lineEdit") else None
+            if le and le.text().strip() == "":
+                return default
+            try:
+                return int(sb.value())
+            except Exception:
+                return default
+
+        return read(sb_min, PROG_MIN_DEFAULT), read(sb_max, PROG_MAX_DEFAULT)
+
+    def _progress_values(self):
+        # Đọc giá trị đang gõ trong spinbox, không đợi commit
+        def _spin_text_or_default(sb, default):
+            try:
+                le = sb.lineEdit()
+                if le:
+                    txt = le.text().strip()
+                    if txt == "":
+                        return default
+                    return int(txt)
+            except Exception:
+                pass
+            try:
+                return int(sb.value())
+            except Exception:
+                return default
+
+        sb_min = getattr(self, "sp_min", None)
+        sb_max = getattr(self, "sp_max", None)
+        pmin = _spin_text_or_default(sb_min, PROG_MIN_DEFAULT) if sb_min else PROG_MIN_DEFAULT
+        pmax = _spin_text_or_default(sb_max, PROG_MAX_DEFAULT) if sb_max else PROG_MAX_DEFAULT
+        return pmin, pmax
+
+    def _current_state(self):
+        kw = self.txt_kw.text().strip() or None
+        st_i = self.cmb_status.currentIndex()
+        coll_i = self.cmb_coll.currentIndex()
+        spr_i = self.cmb_sprint.currentIndex()
+        f = self._date_or_none(self.dt_from)
+        t = self._date_or_none(self.dt_to)
+        if f and t and f > t:
+            f, t = t, f
+        pmin, pmax = self._progress_values()
+        return (kw, st_i, coll_i, spr_i, f, t, pmin, pmax)
+
+    def _on_coll_activated(self, idx: int):
+        if idx < 0:
+            return
+        m = self.cmb_coll.model()
+        try:
+            it = m.item(idx)
+        except Exception:
+            it = None
+        if it is not None and hasattr(it, "isEnabled") and not it.isEnabled():
+            self.cmb_coll.setCurrentIndex(-1)
+            return
+        self._on_filter_changed()
+
+    def _current_filters(self):
+        return {
+            "kw": self._kw_or_none(getattr(self, "txt_kw", None)),
+            "status": (self.cmb_status.currentIndex() if getattr(self, "cmb_status", None) else 0),
+            "coll":   (self.cmb_coll.currentIndex()   if getattr(self, "cmb_coll", None)   else 0),
+            "sprint": (self.cmb_sprint.currentIndex() if getattr(self, "cmb_sprint", None) else 0),
+            "dfrom": self._date_or_none(getattr(self, "dt_from", None)),
+            "dto":   self._date_or_none(getattr(self, "dt_to", None)),
+            "pmin": None,  # nếu có thêm số khác thì điền _num_or_none(...)
+            "pmax": None,
+            "prog": self._progress_range(),  # (min,max)
+        }
+
+    def _default_filters(self):
+        # chuẩn mặc định: không lọc gì, tiến độ 0→100
+        return {
+            "kw": None, "status": 0, "coll": 0, "sprint": 0,
+            "dfrom": None, "dto": None, "pmin": None, "pmax": None,
+            "prog": (PROG_MIN_DEFAULT, PROG_MAX_DEFAULT),
+        }
+
+    def _filters_active(self) -> bool:
+        d = self._filter_defaults
+        if (self.txt_kw.text().strip() or None) is not None: return True
+        if self.cmb_status.currentIndex() != d["status_idx"]: return True
+        if self.cmb_coll.currentIndex()   != d["coll_idx"]:   return True
+        if self.cmb_sprint.currentIndex() != d["sprint_idx"]: return True
+
+        # ngày rỗng thật
+        if self._date_or_none(self.dt_from) is not None: return True
+        if self._date_or_none(self.dt_to)   is not None: return True
+
+        # tiến độ 0..100 là mặc định
+        pmin, pmax = self._progress_values()
+        if pmin != d["min"] or pmax != d["max"]: return True
+        return False
+
+    def _update_clear_button(self):
+        btn: QPushButton = getattr(self, "btn_reset", None)
+        if not btn: return
+        try:
+            active = (self._current_state() != getattr(self, "_default_state", (None, 0, -1, 0, None, None, PROG_MIN_DEFAULT, PROG_MAX_DEFAULT)))
+        except Exception:
+            active = self._filters_active() if hasattr(self, "_filters_active") else False
+        btn.setEnabled(True)
+        btn.setStyleSheet(
+            "QPushButton{background:#d32f2f;color:white;}" if active
+            else "QPushButton{background:#e0e0e0;color:#777;}"
+        )
+
+    def _clear_filters(self):
+        # text
+        if getattr(self, "txt_kw", None): self.txt_kw.clear()
+        # combo
+        if getattr(self, "cmb_status", None): self.cmb_status.setCurrentIndex(0)
+        if getattr(self, "cmb_coll", None):   self.cmb_coll.setCurrentIndex(-1)
+        if getattr(self, "cmb_sprint", None): self.cmb_sprint.setCurrentIndex(0)
+        # date -> rỗng (không lọc)
+        for de in (getattr(self, "dt_from", None), getattr(self, "dt_to", None)):
+            if de: de.setDate(NULL_DATE)
+        # tiến độ -> 0..100 và cập nhật text hiển thị, dùng đúng sp_min/sp_max
+        for sb, val in ((getattr(self, "sp_min", None), PROG_MIN_DEFAULT), (getattr(self, "sp_max", None), PROG_MAX_DEFAULT)):
+            if sb:
+                sb.blockSignals(True)
+                sb.setValue(val)
+                if sb.lineEdit(): sb.lineEdit().setText(str(val))
+                sb.blockSignals(False)
+        self.search()
+        self._update_clear_button()
+
+    def _install_select_all_progress(self):
+        from PySide6.QtCore import QObject, QEvent, QTimer
+        class _SelAll(QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() in (QEvent.FocusIn, QEvent.MouseButtonPress):
+                    le = obj.lineEdit() if hasattr(obj, "lineEdit") else None
+                    if le: QTimer.singleShot(0, le.selectAll)
+                return False
+        f = _SelAll()
+        for sb in (getattr(self, "sp_progress_min", None), getattr(self, "sp_progress_max", None),
+                   getattr(self, "sp_tiendo_min", None),  getattr(self, "sp_tiendo_max", None)):
+            if sb and sb.lineEdit(): sb.lineEdit().installEventFilter(f)
+        self._sel_all_progress = f
+
+    def _wire_filter_state(self):
+        # gọi sau _build_ui(); đảm bảo cập nhật nút khi người dùng thay đổi bất kỳ filter nào
+        sigs = []
+        for w in [getattr(self, "txt_kw", None)]:
+            if w: sigs += [w.textChanged, w.editingFinished]
+        for w in [getattr(self, "sp_min", None), getattr(self, "sp_max", None),
+                  getattr(self, "sp_progress_min", None), getattr(self, "sp_progress_max", None),
+                  getattr(self, "sp_tiendo_min", None), getattr(self, "sp_tiendo_max", None)]:
+            if w: sigs += [w.valueChanged]
+            le = w.lineEdit() if isinstance(w, QAbstractSpinBox) else None
+            if le: sigs += [le.editingFinished]
+        for w in [getattr(self, "dt_from", None), getattr(self, "dt_to", None)]:
+            if w: sigs += [w.dateChanged]
+            le = w.lineEdit() if isinstance(w, QDateEdit) else None
+            if le: sigs += [le.editingFinished]
+        for w in [getattr(self, "cmb_status", None), getattr(self, "cmb_coll", None), getattr(self, "cmb_sprint", None)]:
+            if w: sigs += [w.currentIndexChanged]
+        for s in sigs:
+            try: s.connect(self._update_clear_button)
+            except Exception: pass
+        self._update_clear_button()
 
     def _sort_key(self, s: str) -> str:
         # số -> padding để sort đúng số học; ngày ISO -> giữ nguyên; còn lại -> chữ thường
@@ -630,11 +944,65 @@ class ProductsManagementWidget(QWidget):
         for code, vi in STATUS_VI.items():
             self.cmb_status.addItem(vi, code)
         self.cmb_status.blockSignals(False)
+        # Collections: kèm số sản phẩm, disable mục rỗng
         self.cmb_coll.blockSignals(True)
-        self.cmb_coll.clear(); self.cmb_coll.addItem("Collection: Tất cả","")
-        for r in self.db.list_collections():
-            self.cmb_coll.addItem(f"{r['name']} ({r['code']})", r["id"])
+        self.cmb_coll.clear()
+        try:
+            rows = self.db.query(
+                """
+                SELECT c.id, c.name, c.code, COUNT(p.id) AS cnt
+                FROM dbo.collections c
+                LEFT JOIN dbo.products p ON p.collection_id = c.id
+                GROUP BY c.id, c.name, c.code
+                ORDER BY c.name
+                """,
+                []
+            )
+        except Exception:
+            rows = []
+        for r in rows:
+            self.cmb_coll.addItem(f"{r['name']} ({r['code']})", int(r["id"]))
+            i = self.cmb_coll.count() - 1
+            try:
+                cnt = int(r.get("cnt") or 0)
+            except Exception:
+                cnt = 0
+            if cnt == 0:
+                m = self.cmb_coll.model()
+                try:
+                    it = m.item(i)
+                    if it is not None:
+                        it.setEnabled(False)
+                        try:
+                            from PySide6.QtGui import QColor
+                            it.setForeground(QColor("#999999"))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        # Cho phép placeholder khi index = -1
+        try:
+            self.cmb_coll.setEditable(True)
+            if hasattr(self.cmb_coll, "setPlaceholderText"):
+                self.cmb_coll.setPlaceholderText("Bộ sưu tập: chưa chọn")
+        except Exception:
+            pass
+        self.cmb_coll.setCurrentIndex(-1)
         self.cmb_coll.blockSignals(False)
+        # Guard chọn item disable trong cả view
+        try:
+            v = self.cmb_coll.view()
+            def _guard_press(model_index):
+                try:
+                    it = self.cmb_coll.model().itemFromIndex(model_index)
+                except Exception:
+                    it = None
+                if it is not None and hasattr(it, "isEnabled") and not it.isEnabled():
+                    QTimer.singleShot(0, lambda: self.cmb_coll.setCurrentIndex(-1))
+            v.pressed.connect(_guard_press)
+            v.clicked.connect(_guard_press)
+        except Exception:
+            pass
         self.cmb_sprint.blockSignals(True)
         self.cmb_sprint.clear(); self.cmb_sprint.addItem("Sprint: Tất cả","")
         for r in self.db.list_sprints():
@@ -644,12 +1012,26 @@ class ProductsManagementWidget(QWidget):
     def filters(self):
         kw = self.txt_kw.text().strip() or None
         st = self.cmb_status.currentData() or None
-        coll = self.cmb_coll.currentData() or None
+        # chỉ áp lọc khi item hiện hành và enabled
+        coll = None
+        idx = self.cmb_coll.currentIndex()
+        if idx >= 0:
+            try:
+                it = self.cmb_coll.model().item(idx)
+            except Exception:
+                it = None
+            if it is None or (hasattr(it, "isEnabled") and it.isEnabled()):
+                coll = self.cmb_coll.currentData()
         spr = self.cmb_sprint.currentData() or None
-        f = self.dt_from.date().toString("yyyy-MM-dd")
-        t = self.dt_to.date().toString("yyyy-MM-dd")
+
+        f = self._date_or_none(self.dt_from)
+        t = self._date_or_none(self.dt_to)
+        if f and t and f > t:
+            f, t = t, f
+
+        pmin, pmax = self._progress_values()
         return dict(kw=kw, status=st, coll_id=coll, sprint_id=spr,
-                    prog_min=self.sp_min.value(), prog_max=self.sp_max.value(),
+                    prog_min=pmin, prog_max=pmax,
                     created_from=f, created_to=t)
 
     def search(self):
@@ -659,12 +1041,21 @@ class ProductsManagementWidget(QWidget):
         self._fill_grid(rows)
         if hasattr(self, "_refresh_clear_style"):
             self._refresh_clear_style()
+        self._update_clear_button()  # cập nhật trạng thái nút sau search
 
     def reset_filters(self):
         self.txt_kw.clear(); self.cmb_status.setCurrentIndex(0)
         self.cmb_coll.setCurrentIndex(0); self.cmb_sprint.setCurrentIndex(0)
-        self.sp_min.setValue(0); self.sp_max.setValue(100)
-        self.dt_from.setDate(QDate.currentDate().addMonths(-3)); self.dt_to.setDate(QDate.currentDate())
+        # tiến độ -> 0..100 và cập nhật text hiển thị
+        if getattr(self, "sp_min", None):
+            self.sp_min.setValue(PROG_MIN_DEFAULT)
+            if self.sp_min.lineEdit(): self.sp_min.lineEdit().setText(str(PROG_MIN_DEFAULT))
+        if getattr(self, "sp_max", None):
+            self.sp_max.setValue(PROG_MAX_DEFAULT)
+            if self.sp_max.lineEdit(): self.sp_max.lineEdit().setText(str(PROG_MAX_DEFAULT))
+        # date -> rỗng (không lọc)
+        for de in (self.dt_from, self.dt_to):
+            if de: de.setDate(NULL_DATE)
         self.search()
         self._refresh_clear_style()
 
@@ -842,6 +1233,152 @@ class ProductsManagementWidget(QWidget):
         wb.close()
         QMessageBox.information(self, "Hoàn tất", f"Đã xuất: {path}")
 
+    def import_excel_products(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            QMessageBox.warning(self, "Thiếu thư viện", "Cần cài pandas"); return
+
+        path, _ = QFileDialog.getOpenFileName(self, "Chọn Excel", "", "Excel (*.xlsx *.xls)")
+        if not path:
+            return
+
+        try:
+            df = pd.read_excel(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi đọc Excel", str(e)); return
+
+        import unicodedata, os
+        def norm(s: str) -> str:
+            s = ("" if s is None else str(s)).strip().lower()
+            s = unicodedata.normalize("NFD", s)
+            s = "".join(ch for ch in s if not unicodedata.combining(ch))
+            return " ".join(s.split())
+
+        # map cột
+        cmap = {norm(c): c for c in df.columns}
+        need = ["ma", "ten"]  # bắt buộc
+        if not all(k in cmap for k in need):
+            QMessageBox.warning(self, "Sai định dạng",
+                                "Thiếu cột bắt buộc: 'Mã', 'Tên'"); return
+
+        col_img   = cmap.get("anh")            # tùy chọn
+        col_code  = cmap["ma"]
+        col_name  = cmap["ten"]
+        col_sku   = cmap.get("sku")
+        col_stat  = cmap.get("trang thai")
+        col_prog  = cmap.get("tien do")        # bỏ qua
+        col_coll  = cmap.get("bo suu tap")
+        col_sprint= cmap.get("sprint")
+        col_fabric= cmap.get("vai chinh")
+        col_sup   = cmap.get("nha cc vai")     # không ghi thẳng, để hiển thị từ view
+        # các cột khác: "ke hoach sx","xuong","ton kho","tao luc","cap nhat" -> bỏ qua
+
+        # build từ điển tra cứu
+        colls = self.db.list_collections()
+        coll_by = {}
+        for r in colls:
+            coll_by[norm(r["code"])] = int(r["id"])
+            coll_by[norm(r["name"])] = int(r["id"])
+
+        sprints = {norm(r["code"]): int(r["id"]) for r in self.db.list_sprints()}
+        sprints.update({norm(r["name"]): int(r["id"]) for r in self.db.list_sprints()})
+
+        mats = {norm(m["material_code"]): m for m in self.db.list_materials()}
+        mats.update({norm(m["material_name"]): m for m in self.db.list_materials()})
+
+        base_dir = os.path.dirname(path)
+
+        from typing import Optional
+        def get_coll_id(v: Optional[str]) -> Optional[int]:
+            if not v: return None
+            k = norm(v)
+            if k in coll_by: return coll_by[k]
+            # tự tạo nếu chưa có: code từ tên
+            code = "".join(ch for ch in (v or "").upper() if ch.isalnum() or ch == "_")
+            code = code.replace(" ", "_")[:32] or "COLL"
+            try:
+                self.db.collection_create(code, str(v).strip())
+                # reload map
+                colls2 = self.db.list_collections()
+                for r in colls2:
+                    coll_by[norm(r["code"])] = int(r["id"])
+                    coll_by[norm(r["name"])] = int(r["id"])
+                return coll_by.get(norm(v)) or coll_by.get(norm(code))
+            except Exception:
+                return None
+
+        def get_sprint_id(v: Optional[str]) -> Optional[int]:
+            if not v: return None
+            return sprints.get(norm(v))
+
+        # chuẩn hoá trạng thái
+        from typing import Tuple
+        def to_status_code(v: Optional[str]) -> str:
+            if not v: return "IDEATION"
+            code, _label = normalize_status(str(v))
+            return code or "IDEATION"
+
+        imported = 0; with_image = 0; with_fabric = 0
+
+        for _, row in df.iterrows():
+            code = str(row.get(col_code) or "").strip()
+            if not code:
+                continue
+            name = str(row.get(col_name) or "").strip() or code
+            sku = str(row.get(col_sku) or "").strip() if col_sku else None
+            status = to_status_code(row.get(col_stat) if col_stat else "IDEATION")
+            coll_id = get_coll_id(row.get(col_coll)) if col_coll else None
+            spr_id  = get_sprint_id(row.get(col_sprint)) if col_sprint else None
+
+            # upsert sản phẩm
+            try:
+                self.db.upsert_product(code, name, sku or None, status, coll_id, spr_id, None)
+                imported += 1
+            except Exception as e:
+                # tiếp tục dòng sau nếu lỗi đơn lẻ
+                continue
+
+            pid = self.db.product_id_by_code(code)
+
+            # ảnh chính
+            if col_img and pid:
+                ipath = row.get(col_img)
+                if isinstance(ipath, str):
+                    ipath = ipath.strip()
+                    if ipath and not os.path.isabs(ipath):
+                        ipath = os.path.normpath(os.path.join(base_dir, ipath))
+                    if os.path.exists(ipath):
+                        try:
+                            self.db.add_product_image(int(pid), ipath, 1)
+                            with_image += 1
+                        except Exception:
+                            pass
+
+            # vải chính -> cập nhật BOM active 1 dòng main_fabric, qty=1
+            if col_fabric:
+                v = row.get(col_fabric)
+                key = norm(v) if isinstance(v, str) else ""
+                if key in mats:
+                    m = mats[key]
+                    lines = [{
+                        "material_code": m["material_code"],
+                        "per_unit_qty": 1,
+                        "wastage_pct": None,
+                        "is_main_fabric": 1
+                    }]
+                    try:
+                        self.db.bom_upsert(code, 1, None, lines)
+                        with_fabric += 1
+                    except Exception:
+                        pass
+
+        self.search()
+        QMessageBox.information(self, "Xong",
+            f"Đã import {imported} sản phẩm\n"
+            f"Ảnh chính: {with_image}\n"
+            f"Vải chính: {with_fabric}")
+
     def _add_product(self):
         dlg = ProductDialog(self.db)  # <-- KHÔNG truyền parent
         if dlg.exec() == QDialog.Accepted:  # <-- dùng QDialog.Accepted
@@ -973,27 +1510,38 @@ class ProductsManagementWidget(QWidget):
                 w.currentIndexChanged.connect(self._on_filter_changed)
             elif isinstance(w, (QSpinBox, QDoubleSpinBox)):
                 w.valueChanged.connect(self._on_filter_changed)
+                try:
+                    le = w.lineEdit()
+                    if le is not None:
+                        le.textChanged.connect(self._on_filter_changed)
+                        le.editingFinished.connect(self._on_filter_changed)
+                except Exception:
+                    pass
             elif isinstance(w, QDateEdit):
                 w.dateChanged.connect(self._on_filter_changed)
+                try:
+                    le = w.lineEdit()
+                    if le:
+                        le.editingFinished.connect(self._on_filter_changed)
+                except Exception:
+                    pass
 
     def _filters_active(self) -> bool:
         d = getattr(self, "_filter_defaults", {})
-        if self.txt_kw.text().strip() != d.get("kw", ""): return True
+        if self.txt_kw.text().strip() != (d.get("kw", "") or ""): return True
         if self.cmb_status.currentIndex() != d.get("status_idx", 0): return True
         if self.cmb_coll.currentIndex() != d.get("coll_idx", 0): return True
         if self.cmb_sprint.currentIndex() != d.get("sprint_idx", 0): return True
-        if self.sp_min.value() != d.get("min", 0): return True
-        if self.sp_max.value() != d.get("max", 100): return True
-        if self.dt_from.date().toString("yyyy-MM-dd") != d.get("from"): return True
-        if self.dt_to.date().toString("yyyy-MM-dd") != d.get("to"): return True
+        cur_min, cur_max = self._progress_values()
+        if cur_min != d.get("min", PROG_MIN_DEFAULT): return True
+        if cur_max != d.get("max", PROG_MAX_DEFAULT): return True
+        if (self.dt_from.date().toString("yyyy-MM-dd") if self.dt_from else None) != d.get("from"): return True
+        if (self.dt_to.date().toString("yyyy-MM-dd")   if self.dt_to   else None) != d.get("to"):   return True
         return False
 
     def _refresh_clear_style(self):
         if not hasattr(self, "btn_reset"): return
-        self.btn_reset.setStyleSheet(
-            "QPushButton{font-weight:600; text-decoration: underline;}"
-            if self._filters_active() else ""
-        )
+        self._update_clear_button()
 
     def _bus_connect(self):
         if not self._bus_connected:

@@ -759,7 +759,11 @@ class DatabaseManager:
             where.append("p.sprint_id=?"); args.append(int(sprint_id))
         if has_prog:
             where.append("COALESCE(v.progress_pct,0) BETWEEN ? AND ?"); args += [int(prog_min), int(prog_max)]
-        # KHÔNG áp dụng lọc created_from/created_to để tránh clash kiểu
+        # Áp dụng lọc created_from/created_to (inclusive end)
+        if created_from:
+            where.append("p.created_at >= CAST(? AS date)"); args.append(created_from)
+        if created_to:
+            where.append("p.created_at < DATEADD(day, 1, CAST(? AS date))"); args.append(created_to)
 
         sql.append("WHERE " + " AND ".join(where))
         sql.append("ORDER BY " + ("p.updated_at DESC" if has_updated else "p.product_code"))
