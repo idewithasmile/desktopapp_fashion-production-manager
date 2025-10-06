@@ -764,3 +764,42 @@ class DatabaseManager:
         sql.append("WHERE " + " AND ".join(where))
         sql.append("ORDER BY " + ("p.updated_at DESC" if has_updated else "p.product_code"))
         return self.query("\n".join(sql), args)
+
+    # ---------- PROGRESS / TIMELINE ----------
+    def work_orders_for_timeline(self, factory_id: int | None = None,
+                                 date_from: str | None = None,
+                                 date_to: str | None = None) -> list[dict]:
+        where, p = [], []
+        if factory_id:
+            where.append("w.factory_id = ?"); p.append(int(factory_id))
+        if date_from:
+            where.append("ISNULL(w.planned_end, w.planned_start) >= ?"); p.append(date_from)
+        if date_to:
+            where.append("ISNULL(w.planned_start, w.planned_end) <= ?"); p.append(date_to)
+        where_sql = "WHERE " + " AND ".join(where) if where else ""
+        sql = f"""
+            SELECT w.id            AS wo_id,
+                   w.wo_no,
+                   w.product_id,
+                   p.product_code, p.product_name,
+                   w.factory_id,   f.factory_name,
+                   w.planned_qty,
+                   w.planned_start, w.planned_end,
+                   w.status
+            FROM dbo.work_orders w
+            JOIN dbo.products  p ON p.id = w.product_id
+            JOIN dbo.factories f ON f.id = w.factory_id
+            {where_sql}
+            ORDER BY f.factory_name, ISNULL(w.planned_start, w.planned_end), p.product_code
+        """
+        return self.query(sql, p)
+
+    def update_work_order_dates(self, wo_id: int, planned_start: str | None, planned_end: str | None) -> None:
+        self.execute("UPDATE dbo.work_orders SET planned_start=?, planned_end=? WHERE id=?",
+                     [planned_start, planned_end, int(wo_id)])
+
+    def set_work_order_status(self, wo_id: int, status: str) -> None:
+        self.execute("UPDATE dbo.work_orders SET status=? WHERE id=?", [status, int(wo_id)])
+
+    def update_work_order_qty(self, wo_id: int, qty: float) -> None:
+        self.execute("UPDATE dbo.work_orders SET planned_qty=? WHERE id=?", [qty, int(wo_id)])
