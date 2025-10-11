@@ -119,6 +119,41 @@ STATUS_VI = {
 }
 STATUS_VI_TO_CODE = {v: k for k, v in STATUS_VI.items()}
 
+# Map trạng thái tiếng Việt -> mã chuẩn
+import unicodedata as _ud
+
+def _fold_accents(s: str) -> str:
+    return _ud.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii").strip().lower()
+
+_VI_TO_CODE_FOLDED = { _fold_accents(v): k for k, v in STATUS_VI.items() }
+
+# Bổ sung đồng nghĩa hay gặp
+_VI_TO_CODE_FOLDED.update({
+    "y tuong": "IDEATION",
+    "khong duoc duyet": "REJECTED",
+    "duoc duyet": "APPROVED",
+    "duyet mau": "APPROVED",
+    "dang len rap": "PATTERN_MAKING",
+    "len rap": "PATTERN_MAKING",
+    "dang may mau": "SAMPLE_SEWING",
+    "may mau": "SAMPLE_SEWING",
+    "may mau doi": "COUNTER_SAMPLE",
+    "cho san xuat": "WAITING_PRODUCTION",
+    "dang san xuat": "MANUFACTURING",
+    "dang kinh doanh": "ON_SALE",
+    "ngung kinh doanh": "DISCONTINUED",
+})
+
+def _normalize_status_input(v: str, allowed: set[str]) -> str | None:
+    if not v:
+        return None
+    s = str(v).strip()
+    code = s.upper().replace(" ", "_")
+    if code in allowed:
+        return code
+    code = _VI_TO_CODE_FOLDED.get(_fold_accents(s))
+    return code if code in allowed else None
+
 # màu theo MÃ (giữ màu cũ nếu đã có, chỉ chắc khóa là mã chuẩn)
 STATUS_COLORS = {
     "REJECTED":"#e57373","IDEATION":"#90caf9","APPROVED":"#64b5f6",
@@ -1930,8 +1965,7 @@ class ProductsManagementWidget(QWidget):
             df["product_code"] = df["product_code"].apply(lambda x: x.upper() if x else None)
         allowed = self.db.get_allowed_product_statuses()
         if "status" in df.columns:
-            df["status"] = df["status"].apply(lambda v: (str(v).strip().upper().replace(" ","_") if v else None))
-            df["status"] = df["status"].apply(lambda v: v if v in allowed else None)
+            df["status"] = df["status"].apply(lambda v: _normalize_status_input(v, allowed))
 
         # đảm bảo đủ cột staging
         for col in ["material_code","material_type","unit"]:

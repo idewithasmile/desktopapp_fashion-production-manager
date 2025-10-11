@@ -44,13 +44,20 @@ class DatabaseManager:
         cur.execute(f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}", plist)
         self.cnxn.commit()
 
-    def exec_proc_scalar(self, name: str, params: Iterable[Any] | None = None) -> Optional[int]:
+    def exec_proc_scalar(self, name: str, params: Iterable[Any] | None = None) -> int:
         cur = self._ensure_cursor()
         plist = list(params or [])
         placeholders = ",".join(["?"] * len(plist))
-        cur.execute(f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}", plist)
-        row = cur.fetchone(); self.cnxn.commit()
-        return int(row[0]) if row and row[0] is not None else None
+        sql = f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}"
+        try:
+            cur.execute(sql, plist)
+            row = cur.fetchone()
+        except pyodbc.ProgrammingError:
+            # SP không trả resultset
+            self.cnxn.commit()
+            return 0
+        self.cnxn.commit()
+        return int(row[0]) if row and row[0] is not None else 0
 
     def _first(self, sql: str, params=None):
         rows = self.query(sql, params or []); return rows[0] if rows else None
@@ -106,67 +113,107 @@ class DatabaseManager:
         """)  # không có progress/planned/factory/onhand
 
     def ensure_import_helpers(self):
-        # chỉ còn 2 SP, không tạo UDF
+        # tạo bảng staging nếu thiếu
         self.ensure_import_staging()
 
+        # --- Collections ---
         self.execute(r"""
-        CREATE OR ALTER PROCEDURE dbo.usp_Import_UpdateCollections
-        AS
-        BEGIN
-          SET NOCOUNT ON;
-
-          ;WITH Raw AS (
-            SELECT DISTINCT NULLIF(LTRIM(RTRIM(collection_name)),'') AS cname
-            FROM dbo.stg_products
-            WHERE NULLIF(LTRIM(RTRIM(collection_name)),'') IS NOT NULL
-          )
-          -- Nếu có cột 'code' và cần chèn, có thể thêm sau; mặc định chỉ chèn 'name'
-          INSERT INTO dbo.collections(name)
-          SELECT DISTINCT r.cname
-          FROM Raw r
-          WHERE NOT EXISTS (
-            SELECT 1 FROM dbo.collections c
-            WHERE c.name COLLATE Latin1_General_CI_AI = r.cname COLLATE Latin1_General_CI_AI
-          );
-
-          UPDATE p SET p.collection_id = c.id
-          FROM dbo.products p
-          JOIN dbo.stg_products s ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
-          JOIN dbo.collections c ON c.name COLLATE Latin1_General_CI_AI = s.collection_name COLLATE Latin1_General_CI_AI
-          WHERE NULLIF(LTRIM(RTRIM(s.collection_name)), '') IS NOT NULL;
-
-          SELECT @@ROWCOUNT;
-        END;
-        """)
-
+IF OBJECT_ID(N'dbo.usp_Import_UpdateCollections','P') IS NOT NULL
+  DROP PROCEDURE dbo.usp_Import_UpdateCollections;
+""")
         self.execute(r"""
-        CREATE OR ALTER PROCEDURE dbo.usp_Import_UpdateSprints
-        AS
-        BEGIN
-          SET NOCOUNT ON;
+CREATE PROCEDURE dbo.usp_Import_UpdateCollections
+AS
+BEGIN
+  SET NOCOUNT ON;
 
-          ;WITH Raw AS (
-            SELECT DISTINCT NULLIF(LTRIM(RTRIM(sprint_name)),'') AS sname
-            FROM dbo.stg_products
-            WHERE NULLIF(LTRIM(RTRIM(sprint_name)),'') IS NOT NULL
-          )
-          INSERT INTO dbo.sprints(name)
-          SELECT DISTINCT r.sname
-          FROM Raw r
-          WHERE NOT EXISTS (
-            SELECT 1 FROM dbo.sprints sp
-            WHERE sp.name COLLATE Latin1_General_CI_AI = r.sname COLLATE Latin1_General_CI_AI
-          );
+  IF OBJECT_ID('tempdb..#raw') IS NOT NULL DROP TABLE #raw;
+  SELECT DISTINCT cname = NULLIF(LTRIM(RTRIM(collection_name)),'')
+  INTO #raw
+  FROM dbo.stg_products
+  WHERE NULLIF(LTRIM(RTRIM(collection_name)),'') IS NOT NULL;
 
-          UPDATE p SET p.sprint_id = sp.id
-          FROM dbo.products p
-          JOIN dbo.stg_products s ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
-          JOIN dbo.sprints sp ON sp.name COLLATE Latin1_General_CI_AI = s.sprint_name COLLATE Latin1_General_CI_AI
-          WHERE NULLIF(LTRIM(RTRIM(s.sprint_name)), '') IS NOT NULL;
+  DECLARE @HasCode bit = CASE WHEN EXISTS(
+      SELECT 1 FROM sys.columns
+      WHERE object_id=OBJECT_ID('dbo.collections') AND name='code' AND is_nullable=0
+  ) THEN 1 ELSE 0 END;
 
-          SELECT @@ROWCOUNT;
-        END;
-        """)
+  IF @HasCode = 1
+  BEGIN
+    IF OBJECT_ID('tempdb..#final') IS NOT NULL DROP TABLE #final;
+    SELECT cname,
+           base_code = LEFT(UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(cname,' ','_'),'-','_'),'/','_'),'.','_'),',','_')),64)
+    INTO #final
+    FROM #raw;
+
+    INSERT INTO dbo.collections(code,name)
+    SELECT f.base_code, f.cname
+    FROM #final f
+    WHERE NOT EXISTS (
+      SELECT 1 FROM dbo.collections c
+      WHERE c.code = f.base_code
+         OR c.name COLLATE Latin1_General_CI_AI = f.cname COLLATE Latin1_General_CI_AI
+    );
+  END
+  ELSE
+  BEGIN
+    INSERT INTO dbo.collections(name)
+    SELECT r.cname
+    FROM #raw r
+    WHERE NOT EXISTS (
+      SELECT 1 FROM dbo.collections c
+      WHERE c.name COLLATE Latin1_General_CI_AI = r.cname COLLATE Latin1_General_CI_AI
+    );
+  END
+
+  UPDATE p
+     SET p.collection_id = c.id
+  FROM dbo.products p
+  JOIN dbo.stg_products s ON UPPER(p.product_code)=UPPER(s.product_code)
+  JOIN dbo.collections c
+    ON c.name COLLATE Latin1_General_CI_AI = s.collection_name COLLATE Latin1_General_CI_AI
+  WHERE NULLIF(LTRIM(RTRIM(s.collection_name)),'') IS NOT NULL;
+
+  SELECT @@ROWCOUNT;
+END
+""")
+
+        # --- Sprints ---
+        self.execute(r"""
+IF OBJECT_ID(N'dbo.usp_Import_UpdateSprints','P') IS NOT NULL
+  DROP PROCEDURE dbo.usp_Import_UpdateSprints;
+""")
+        self.execute(r"""
+CREATE PROCEDURE dbo.usp_Import_UpdateSprints
+AS
+BEGIN
+  SET NOCOUNT ON;
+
+  IF OBJECT_ID('tempdb..#raw') IS NOT NULL DROP TABLE #raw;
+  SELECT DISTINCT sname = NULLIF(LTRIM(RTRIM(sprint_name)),'')
+  INTO #raw
+  FROM dbo.stg_products
+  WHERE NULLIF(LTRIM(RTRIM(sprint_name)),'') IS NOT NULL;
+
+  INSERT INTO dbo.sprints(name)
+  SELECT r.sname
+  FROM #raw r
+  WHERE NOT EXISTS (
+    SELECT 1 FROM dbo.sprints sp
+    WHERE sp.name COLLATE Latin1_General_CI_AI = r.sname COLLATE Latin1_General_CI_AI
+  );
+
+  UPDATE p
+     SET p.sprint_id = sp.id
+  FROM dbo.products p
+  JOIN dbo.stg_products s ON UPPER(p.product_code)=UPPER(s.product_code)
+  JOIN dbo.sprints sp
+    ON sp.name COLLATE Latin1_General_CI_AI = s.sprint_name COLLATE Latin1_General_CI_AI
+  WHERE NULLIF(LTRIM(RTRIM(s.sprint_name)),'') IS NOT NULL;
+
+  SELECT @@ROWCOUNT;
+END
+""")
 
     def ensure_import_prereqs(self):
         self.ensure_material_defaults()
