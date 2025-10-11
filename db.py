@@ -1,38 +1,261 @@
 import pyodbc
 from typing import Any, Dict, Iterable, List, Optional
+import pandas as pd, json, re
 from settings import build_connection_string
 from common import notify_product_change, notify
-import json
 
 class DatabaseManager:
     def __init__(self, conn_str: str):
-        self.connection_string = conn_str  # FIX
+        self.connection_string = conn_str
+        self.cnxn: Optional[pyodbc.Connection] = None
+        self.cursor: Optional[pyodbc.Cursor] = None
 
+    # ----- kết nối ổn định -----
     def connect(self):
-        return pyodbc.connect(self.connection_string, autocommit=True)
+        if self.cnxn: return
+        self.cnxn = pyodbc.connect(self.connection_string)
+        self.cursor = self.cnxn.cursor()
 
-    # --------------------- low level ---------------------
+    def close(self):
+        try:
+            if self.cursor: self.cursor.close()
+        finally:
+            if self.cnxn: self.cnxn.close()
+        self.cursor = None; self.cnxn = None
+
+    def _ensure_cursor(self) -> pyodbc.Cursor:
+        if not self.cursor: self.connect()
+        return self.cursor
+
+    # ----- low-level -----
     def query(self, sql: str, params: Optional[list] = None) -> List[Dict[str, Any]]:
-        with self.connect() as cn:
-            cur = cn.cursor()
-            cur.execute(sql, params or [])
-            cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        cur = self._ensure_cursor()
+        cur.execute(sql, params or [])
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
 
     def execute(self, sql: str, params: Optional[list] = None) -> None:
-        with self.connect() as cn:
-            cn.cursor().execute(sql, params or [])
+        cur = self._ensure_cursor(); cur.execute(sql, params or []); self.cnxn.commit()
 
     def exec_proc(self, name: str, params: Iterable[Any] | None = None) -> None:
+        cur = self._ensure_cursor()
         plist = list(params or [])
-        placeholders = ",".join(["?" for _ in plist])
-        sql = f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}"
-        with self.connect() as cn:
-            cn.autocommit = True
-            cur = cn.cursor()
-            cur.execute(sql, plist)
+        placeholders = ",".join(["?"] * len(plist))
+        cur.execute(f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}", plist)
+        self.cnxn.commit()
 
-    # --------------------- domain helpers ----------------
+    def exec_proc_scalar(self, name: str, params: Iterable[Any] | None = None) -> Optional[int]:
+        cur = self._ensure_cursor()
+        plist = list(params or [])
+        placeholders = ",".join(["?"] * len(plist))
+        cur.execute(f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}", plist)
+        row = cur.fetchone(); self.cnxn.commit()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def _first(self, sql: str, params=None):
+        rows = self.query(sql, params or []); return rows[0] if rows else None
+
+    # ----- chuẩn bị import -----
+    def ensure_material_defaults(self):
+        self.execute("""
+        IF NOT EXISTS (SELECT 1 FROM sys.default_constraints dc
+          JOIN sys.columns c ON dc.parent_object_id=c.object_id AND dc.parent_column_id=c.column_id
+          WHERE dc.parent_object_id=OBJECT_ID('dbo.materials') AND c.name='material_type')
+        ALTER TABLE dbo.materials ADD CONSTRAINT DF_materials_type DEFAULT (N'FABRIC') FOR material_type;
+        IF NOT EXISTS (SELECT 1 FROM sys.default_constraints dc
+          JOIN sys.columns c ON dc.parent_object_id=c.object_id AND dc.parent_column_id=c.column_id
+          WHERE dc.parent_object_id=OBJECT_ID('dbo.materials') AND c.name='unit')
+        ALTER TABLE dbo.materials ADD CONSTRAINT DF_materials_unit DEFAULT (N'm') FOR unit;
+        """)
+
+    def ensure_import_staging(self):
+        self.execute("""
+        IF OBJECT_ID('dbo.stg_products','U') IS NULL
+        CREATE TABLE dbo.stg_products(
+            product_code    nvarchar(128) NULL,
+            product_name    nvarchar(255) NULL,
+            sku             nvarchar(128) NULL,
+            status          nvarchar(64)  NULL,
+            collection_name nvarchar(255) NULL,
+            sprint_name     nvarchar(255) NULL,
+            material_code   nvarchar(128) NULL,
+            material_name   nvarchar(255) NULL,
+            material_type   nvarchar(64)  NULL,
+            unit            nvarchar(32)  NULL,
+            supplier_name   nvarchar(255) NULL
+        );
+        """)
+
+    def ensure_import_helpers(self):
+        # chỉ còn 2 SP, không tạo UDF
+        self.ensure_import_staging()
+
+        self.execute(r"""
+        CREATE OR ALTER PROCEDURE dbo.usp_Import_UpdateCollections
+        AS
+        BEGIN
+          SET NOCOUNT ON;
+
+          ;WITH Raw AS (
+            SELECT DISTINCT NULLIF(LTRIM(RTRIM(collection_name)),'') AS cname
+            FROM dbo.stg_products
+            WHERE NULLIF(LTRIM(RTRIM(collection_name)),'') IS NOT NULL
+          )
+          -- Nếu có cột 'code' và cần chèn, có thể thêm sau; mặc định chỉ chèn 'name'
+          INSERT INTO dbo.collections(name)
+          SELECT DISTINCT r.cname
+          FROM Raw r
+          WHERE NOT EXISTS (
+            SELECT 1 FROM dbo.collections c
+            WHERE c.name COLLATE Latin1_General_CI_AI = r.cname COLLATE Latin1_General_CI_AI
+          );
+
+          UPDATE p SET p.collection_id = c.id
+          FROM dbo.products p
+          JOIN dbo.stg_products s ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
+          JOIN dbo.collections c ON c.name COLLATE Latin1_General_CI_AI = s.collection_name COLLATE Latin1_General_CI_AI
+          WHERE NULLIF(LTRIM(RTRIM(s.collection_name)), '') IS NOT NULL;
+
+          SELECT @@ROWCOUNT;
+        END;
+        """)
+
+        self.execute(r"""
+        CREATE OR ALTER PROCEDURE dbo.usp_Import_UpdateSprints
+        AS
+        BEGIN
+          SET NOCOUNT ON;
+
+          ;WITH Raw AS (
+            SELECT DISTINCT NULLIF(LTRIM(RTRIM(sprint_name)),'') AS sname
+            FROM dbo.stg_products
+            WHERE NULLIF(LTRIM(RTRIM(sprint_name)),'') IS NOT NULL
+          )
+          INSERT INTO dbo.sprints(name)
+          SELECT DISTINCT r.sname
+          FROM Raw r
+          WHERE NOT EXISTS (
+            SELECT 1 FROM dbo.sprints sp
+            WHERE sp.name COLLATE Latin1_General_CI_AI = r.sname COLLATE Latin1_General_CI_AI
+          );
+
+          UPDATE p SET p.sprint_id = sp.id
+          FROM dbo.products p
+          JOIN dbo.stg_products s ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
+          JOIN dbo.sprints sp ON sp.name COLLATE Latin1_General_CI_AI = s.sprint_name COLLATE Latin1_General_CI_AI
+          WHERE NULLIF(LTRIM(RTRIM(s.sprint_name)), '') IS NOT NULL;
+
+          SELECT @@ROWCOUNT;
+        END;
+        """)
+
+    def ensure_import_prereqs(self):
+        self.ensure_material_defaults()
+        self.ensure_import_staging()
+        self.ensure_import_helpers()
+
+    def truncate_staging(self):
+        self.execute("TRUNCATE TABLE dbo.stg_products;")
+
+    def stage_products_df(self, df: pd.DataFrame):
+        cur = self._ensure_cursor()
+        def _s(x):
+            if x is None or (isinstance(x, float) and pd.isna(x)): return None
+            v = str(x).strip(); return v if v else None
+        cols = ["product_code","product_name","sku","status",
+                "collection_name","sprint_name","material_code","material_name",
+                "material_type","unit","supplier_name"]
+        for c in cols:
+            if c not in df.columns: df[c] = None
+            df[c] = df[c].map(_s)
+        rows = df[cols].values.tolist()
+        q = ("INSERT INTO dbo.stg_products("
+             "product_code,product_name,sku,status,collection_name,sprint_name,"
+             "material_code,material_name,material_type,unit,supplier_name)"
+             " VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        try:
+            cur.setinputsizes([(pyodbc.SQL_WVARCHAR, 4000, 0)] * 11)  # ép NVARCHAR, tránh lỗi kiểu khi fast_executemany
+            cur.fast_executemany = True
+            cur.executemany(q, rows); self.cnxn.commit()
+        except pyodbc.Error:
+            self.cnxn.rollback(); cur.fast_executemany = False
+            cur.executemany(q, rows); self.cnxn.commit()
+
+    # ----- nghiệp vụ import -----
+    def get_allowed_product_statuses(self) -> set[str]:
+        row = self._first("""
+            SELECT cc.definition FROM sys.check_constraints AS cc
+            WHERE cc.name='CK_products_status' AND cc.parent_object_id=OBJECT_ID('dbo.products');
+        """, [])
+        allowed = set()
+        if row and row.get("definition"):
+            allowed = {m.strip().upper() for m in re.findall(r"'([^']+)'", row["definition"])}
+        if not allowed:
+            rows = self.query("SELECT DISTINCT status FROM dbo.products WHERE status IS NOT NULL;", [])
+            allowed = {(r["status"] or "").strip().upper() for r in rows if r.get("status")}
+        return allowed
+
+    def get_default_product_status(self) -> Optional[str]:
+        row = self._first("""
+        SELECT dc.definition
+        FROM sys.default_constraints dc
+        JOIN sys.columns c ON c.object_id=dc.parent_object_id AND c.column_id=dc.parent_column_id
+        WHERE dc.parent_object_id=OBJECT_ID('dbo.products') AND c.name='status';
+        """, [])
+        if row and row.get("definition"):
+            m = re.search(r"(?:DEFAULT\s*\()?\s*N?'([^']+)'\s*\)?", row["definition"], re.IGNORECASE)
+            return m.group(1).strip().upper() if m else None
+        return None
+
+    def merge_update_products(self) -> int:
+        cur = self._ensure_cursor()
+        cur.execute(r"""
+        SET NOCOUNT ON; DECLARE @n int=0;
+        ;WITH S AS (
+          SELECT
+            UPPER(LTRIM(RTRIM(product_code))) COLLATE Latin1_General_CI_AI AS product_code,
+            NULLIF(LTRIM(RTRIM(product_name)),'') AS product_name,
+            NULLIF(LTRIM(RTRIM(sku)),'')          AS sku,
+            NULLIF(LTRIM(RTRIM(status)),'')       AS status
+          FROM dbo.stg_products
+          WHERE product_code IS NOT NULL AND LTRIM(RTRIM(product_code))<>''
+        )
+        UPDATE p SET
+          p.product_name = COALESCE(S.product_name, p.product_name),
+          p.sku          = COALESCE(S.sku,          p.sku),
+          p.status       = COALESCE(S.status,       p.status)
+        FROM dbo.products p
+        JOIN S ON UPPER(p.product_code) COLLATE Latin1_General_CI_AI = S.product_code;
+        SET @n=@@ROWCOUNT; SELECT @n;
+        """)
+        n = int((cur.fetchone() or [0])[0]); self.cnxn.commit(); return n
+
+    def insert_new_products_via_sp(self) -> int:
+        allowed = self.get_allowed_product_statuses()
+        default_status = self.get_default_product_status()
+        rows = self.query("""
+          SELECT s.product_code, s.product_name, s.sku, NULLIF(LTRIM(RTRIM(s.status)),'') AS status
+          FROM dbo.stg_products s
+          WHERE LTRIM(RTRIM(s.product_code))<>''
+            AND NOT EXISTS (SELECT 1 FROM dbo.products p WHERE p.product_code=s.product_code)
+        """)
+        if not rows: return 0
+        cur = self._ensure_cursor(); n=0
+        for r in rows:
+            st = (r["status"] or "").strip().upper() or None
+            st = st if (st and st in allowed) else (default_status or None)
+            cur.execute("EXEC dbo.sp_upsert_product ?, ?, ?, ?", r["product_code"], r["product_name"], r["sku"], st); n+=1
+        self.cnxn.commit(); return n
+
+    def update_product_collection_from_staging(self) -> int:
+        self.ensure_import_helpers()
+        return int(self.exec_proc_scalar("dbo.usp_Import_UpdateCollections") or 0)
+
+    def update_product_sprint_from_staging(self) -> int:
+        self.ensure_import_helpers()
+        return int(self.exec_proc_scalar("dbo.usp_Import_UpdateSprints") or 0)
+
+    # ----- domain helpers (giữ nguyên các methods cần thiết) -----
     def get_collections(self):
         sql = "SELECT id, code, name FROM dbo.collections WHERE active=1 ORDER BY code"
         return self.query(sql)
@@ -41,7 +264,12 @@ class DatabaseManager:
         rows = self.query("SELECT 1 FROM sys.objects WHERE type='P' AND name=?", [name])
         return bool(rows)
 
-    # ---- Products helpers
+    def scalar(self, sql: str, params=None):
+        rows = self.query(sql, params or [])
+        if not rows:
+            return None
+        return next(iter(rows[0].values()))
+
     def product_exists(self, code: str) -> bool:
         rows = self.query("SELECT 1 FROM dbo.products WHERE product_code=?", [code])
         return bool(rows)
@@ -72,7 +300,6 @@ class DatabaseManager:
         name = (name or "").strip()
         if not code or not name:
             raise ValueError("Mã/Tên bộ sưu tập không được rỗng")
-        # uniqueness
         if self.query("SELECT 1 FROM dbo.collections WHERE code=?", [code]):
             raise RuntimeError("Mã bộ sưu tập đã tồn tại")
 
@@ -149,7 +376,6 @@ class DatabaseManager:
     def search_products(self, kw: str | None = None, status: str | None = None, coll_id: int | None = None,
                         sprint_id: int | None = None, prog_min: int = 0, prog_max: int = 100,
                         created_from: str | None = None, created_to: str | None = None, limit: int = 1000) -> list[dict]:
-        # TOP không dùng placeholder để tránh lệch tham số
         sql = [
             f"""
             SELECT TOP ({int(limit)})
@@ -178,7 +404,6 @@ class DatabaseManager:
         if sprint_id:
             sql.append("AND p.sprint_id=?"); args.append(int(sprint_id))
         sql.append("AND COALESCE(v.progress_pct,0) BETWEEN ? AND ?"); args += [int(prog_min), int(prog_max)]
-        # Không lọc theo created_from/created_to ở đây để tránh clash kiểu nếu cột là bigint trong dữ liệu seed
         sql.append("ORDER BY p.updated_at DESC, p.id DESC")
         return self.query("\n".join(sql), args)
 
@@ -212,7 +437,6 @@ class DatabaseManager:
         )
         return rows[0] if rows else None
 
-    # --- Suppliers
     def list_suppliers(self):
         cols = {r["name"] for r in self.query(
             "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.suppliers')"
@@ -246,15 +470,12 @@ class DatabaseManager:
         self.execute("DELETE FROM dbo.suppliers WHERE id=?", [supplier_id])
         notify("suppliers", "delete", [supplier_id], {})
 
-    # --- Warehouses
     def list_warehouses(self):
-        # bảng dbo.warehouses chỉ có: id, name, location
         return self.query(
             "SELECT id, name AS warehouse_name, name AS warehouse_code, location "
             "FROM dbo.warehouses ORDER BY name"
         )
 
-    # --- Inventory views
     def material_onhand(self, warehouse_id: int | None = None):
         sql = "SELECT * FROM dbo.v_material_onhand"
         return self.query(sql if warehouse_id is None else sql+" WHERE warehouse_id=?", [warehouse_id] if warehouse_id is not None else [])
@@ -343,18 +564,15 @@ class DatabaseManager:
 
     def upsert_product(self, code: str, name: str, sku: str | None, status: str,
                        collection_id: int | None = None, sprint_id: int | None = None, progress: int | None = None) -> None:
-        """Tạo/cập nhật sản phẩm (mở rộng hỗ trợ collection/sprint/progress nếu proc nhận)."""
         try:
             self.exec_proc("sp_upsert_product", [code, name, sku, status, collection_id, sprint_id, progress])
         except Exception:
-            # fallback proc 4 tham số
             self.exec_proc("sp_upsert_product", [code, name, sku, status])
         pid_row = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code= ?", [code])
         if pid_row:
             notify_product_change("products", "upsert", [int(pid_row[0]["id"])], {"code": code})
 
     def set_product_status_by_id(self, product_id: int, new_status: str) -> None:
-        """Đổi trạng thái khi kéo-thả trên Kanban."""
         self.execute("UPDATE dbo.products SET status=? WHERE id=?", [new_status, product_id])
         notify_product_change("status_changed", [product_id], {"status": new_status})
 
@@ -440,7 +658,6 @@ class DatabaseManager:
             cn.commit()
         notify("products", "collection_reordered", ordered_product_ids, {"collection_id": collection_id})
 
-    # ===== New helpers for product management =====
     def list_status(self):
         return [{"code": k, "name": k} for k in [
             "REJECTED","IDEATION","APPROVED","PATTERN_MAKING","SAMPLE_SEWING",
@@ -488,116 +705,7 @@ class DatabaseManager:
         return r[0]["blob"] if r else None
 
     def _conn(self):
-        """Helper to get a connection for transaction management"""
         return pyodbc.connect(self.connection_string, autocommit=False)
-
-    # --- BOM Methods ---
-    def product_id_by_code(self, code: str):
-        r = self.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])
-        return int(r[0]["id"]) if r else None
-
-    def list_materials(self):
-        return self.query("""
-            SELECT material_code, material_name, material_type, unit
-            FROM dbo.materials ORDER BY material_code
-        """)
-
-    def material_by_code(self, code: str):
-        r = self.query("""
-            SELECT TOP 1 material_code, material_name, material_type, unit, id
-            FROM dbo.materials WHERE material_code=?
-        """, [code])
-        return r[0] if r else None
-
-    def product_bom(self, product_code: str):
-        return self.query("""
-            SELECT m.material_code, m.material_name, m.material_type, m.unit,
-                   bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
-            FROM dbo.products p
-            JOIN dbo.product_boms b   ON b.product_id = p.id AND b.is_active = 1
-            JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
-            JOIN dbo.materials m      ON m.id = bl.material_id
-            WHERE p.product_code = ?
-            ORDER BY bl.is_main_fabric DESC, m.material_code
-        """, [product_code])
-
-    def active_bom_lines_of(self, product_code: str):
-        # dùng để "Sao chép từ sản phẩm…"
-        return self.product_bom(product_code)
-
-    def get_max_bom_version(self, product_code: str) -> int:
-        r = self.query("""
-            SELECT ISNULL(MAX(b.version_no), 0) AS v
-            FROM dbo.product_boms b
-            JOIN dbo.products p ON p.id = b.product_id
-            WHERE p.product_code = ?
-        """, [product_code])
-        return int(r[0]["v"]) if r else 0
-
-    def bom_upsert(self, product_code: str, version_no: int | None, notes: str | None, lines: list[dict]):
-        """
-        lines: [{material_code, per_unit_qty, wastage_pct, is_main_fabric}, ...]
-        Ưu tiên gọi proc JSON nếu có. Fallback chèn tay trong 1 transaction.
-        """
-        # 1) Thử proc JSON (mới)
-        payload = json.dumps(lines, ensure_ascii=False)
-        for proc in ("usp_bom_upsert", "sp_bom_upsert"):
-            try:
-                self.exec_proc(proc, [product_code, int(version_no or 0), notes, payload])
-                return
-            except Exception:
-                pass
-
-        # 2) Fallback: chèn tay
-        pid = self.product_id_by_code(product_code)
-        if not pid:
-            raise RuntimeError(f"Không tìm thấy sản phẩm '{product_code}'")
-
-        # chọn version
-        v = int(version_no) if version_no else (self.get_max_bom_version(product_code) + 1)
-
-        cn = self._conn()   # giả định DatabaseManager có _conn() trả pyodbc.Connection
-        cur = cn.cursor()
-        try:
-            # bỏ active hiện tại
-            cur.execute("UPDATE dbo.product_boms SET is_active=0 WHERE product_id=?", pid)
-            # tạo bom mới
-            cur.execute("""
-                INSERT INTO dbo.product_boms(product_id, version_no, is_active, notes)
-                OUTPUT INSERTED.id
-                VALUES (?, ?, 1, ?)
-            """, pid, v, notes)
-            bom_id = cur.fetchone()[0]
-
-            # chèn dòng
-            for ln in lines:
-                mc = (ln.get("material_code") or "").strip()
-                if not mc:
-                    continue
-                cur.execute("SELECT TOP 1 id FROM dbo.materials WHERE material_code=?", mc)
-                row = cur.fetchone()
-                if not row:
-                    raise RuntimeError(f"NVL không tồn tại: {mc}")
-                mid = int(row[0])
-                per = float(ln.get("per_unit_qty") or 0.0)
-                wast = float(ln.get("wastage_pct") or 0.0)
-                main = 1 if ln.get("is_main_fabric") else 0
-                cur.execute("""
-                    INSERT INTO dbo.product_bom_lines(bom_id, material_id, per_unit_qty, wastage_pct, is_main_fabric)
-                    VALUES (?, ?, ?, ?, ?)
-                """, bom_id, mid, per, wast, main)
-
-            cn.commit()
-        except Exception:
-            cn.rollback()
-            raise
-
-    # ==== helper: kiểm tra object tồn tại (view/bảng) ====
-    def _obj_exists(self, name: str) -> bool:
-        return bool(self.query("SELECT 1 FROM sys.objects WHERE object_id=OBJECT_ID(?)", [name]))
-
-    def _col_exists(self, table: str, col: str) -> bool:
-        return bool(self.query("SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?", [table, col]))
 
     def product_detail_by_id(self, pid: int):
         return self.query("""
@@ -666,20 +774,7 @@ class DatabaseManager:
             FROM dbo.v_product_main_fabric WHERE product_id=?
         """, [int(product_id)])
 
-    def product_primary_image_blob(self, product_id: int):
-        r = self.query("""
-            SELECT TOP 1 COALESCE(thumb, bytes) AS blob
-            FROM dbo.product_images
-            WHERE product_id=?
-            ORDER BY is_primary DESC, created_at DESC
-        """, [int(product_id)])
-        return r[0]["blob"] if r else None
-
     def set_main_fabric(self, product_code: str, material_code: str):
-        """
-        Đặt đúng 1 dòng is_main_fabric=1 trong BOM active của sản phẩm.
-        Không tạo BOM mới.
-        """
         sql = """
         UPDATE bl
         SET bl.is_main_fabric = CASE WHEN m.material_code = ? THEN 1 ELSE 0 END
@@ -691,85 +786,6 @@ class DatabaseManager:
         """
         self.execute(sql, [str(material_code), str(product_code)])
 
-    def product_full_table(self, kw: str|None=None, status: str|None=None,
-                           coll_id: int|None=None, sprint_id: int|None=None,
-                           prog_min: int=0, prog_max: int=100,
-                           created_from: str|None=None, created_to: str|None=None,
-                           limit: int=1000) -> list[dict]:
-        has_prog   = self._obj_exists('dbo.v_products_with_progress')
-        has_mf     = self._obj_exists('dbo.v_product_main_fabric')
-        has_onhand = self._obj_exists('dbo.v_product_onhand')
-        has_wo     = self._obj_exists('dbo.v_work_orders')
-        has_created= self._col_exists('dbo.products','created_at')
-        has_updated= self._col_exists('dbo.products','updated_at')
-
-        sel = [
-            "p.id","p.product_code","p.product_name","p.sku","p.status",
-            "c.name AS collection_name","sp.name AS sprint_name",
-            ("COALESCE(v.progress_pct,0) AS progress" if has_prog else "CAST(0 AS INT) AS progress"),
-            ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
-            ("mf.fabric_supplier_name"          if has_mf else "NULL AS fabric_supplier_name"),
-            ("inv.onhand_qty"                   if has_onhand else "NULL AS onhand_qty"),
-            ("wo.planned_qty"                   if has_wo else "NULL AS planned_qty"),
-            ("wo.factory_name"                  if has_wo else "NULL AS factory_name"),
-            ("p.created_at"                     if has_created else "NULL AS created_at"),
-            ("p.updated_at"                     if has_updated else "NULL AS updated_at"),
-        ]
-
-        sql = [
-            f"SELECT TOP ({int(limit)}) " + ", ".join(sel),
-            "FROM dbo.products p",
-            "LEFT JOIN dbo.collections c ON c.id=p.collection_id",
-            "LEFT JOIN dbo.sprints sp ON sp.id=p.sprint_id",
-        ]
-        if has_prog:
-            sql.append("LEFT JOIN dbo.v_products_with_progress v ON v.id=p.id")
-        if has_mf:
-            sql.append("LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id=p.id")
-        if has_onhand:
-            sql.append("""
-            LEFT JOIN (
-                SELECT product_id, SUM(qty_on_hand) AS onhand_qty
-                FROM dbo.v_product_onhand
-                GROUP BY product_id
-            ) inv ON inv.product_id=p.id
-            """)
-        if has_wo:
-            sql.append("""
-            OUTER APPLY (
-                SELECT TOP 1 planned_qty, factory_name
-                FROM dbo.v_work_orders w
-                WHERE w.product_code = p.product_code
-                ORDER BY 
-                    CASE WHEN w.planned_start IS NULL THEN 1 ELSE 0 END,  -- nulls last
-                    w.planned_start DESC,
-                    w.id DESC
-            ) wo
-            """)
-
-        where, args = ["1=1"], []
-        if kw:
-            like = f"%{kw.strip()}%"; where.append("(p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)")
-            args += [like, like, like]
-        if status:
-            where.append("p.status=?"); args.append(status)
-        if coll_id:
-            where.append("p.collection_id=?"); args.append(int(coll_id))
-        if sprint_id:
-            where.append("p.sprint_id=?"); args.append(int(sprint_id))
-        if has_prog:
-            where.append("COALESCE(v.progress_pct,0) BETWEEN ? AND ?"); args += [int(prog_min), int(prog_max)]
-        # Áp dụng lọc created_from/created_to (inclusive end)
-        if created_from:
-            where.append("p.created_at >= CAST(? AS date)"); args.append(created_from)
-        if created_to:
-            where.append("p.created_at < DATEADD(day, 1, CAST(? AS date))"); args.append(created_to)
-
-        sql.append("WHERE " + " AND ".join(where))
-        sql.append("ORDER BY " + ("p.updated_at DESC" if has_updated else "p.product_code"))
-        return self.query("\n".join(sql), args)
-
-    # ---------- PROGRESS / TIMELINE ----------
     def work_orders_for_timeline(self, factory_id: int | None = None,
                                  date_from: str | None = None,
                                  date_to: str | None = None) -> list[dict]:
@@ -807,3 +823,353 @@ class DatabaseManager:
 
     def update_work_order_qty(self, wo_id: int, qty: float) -> None:
         self.execute("UPDATE dbo.work_orders SET planned_qty=? WHERE id=?", [qty, int(wo_id)])
+
+    def dedupe_collections(self):
+        sql = r"""
+        ;WITH C AS (
+          SELECT c.id, c.name,
+                 CASE
+                   WHEN RIGHT(LTRIM(RTRIM(c.name)),1) BETWEEN '0' AND '9'
+                        AND CHARINDEX('_', REVERSE(LTRIM(RTRIM(c.name)))) > 0
+                        AND TRY_CONVERT(int, RIGHT(LTRIM(RTRIM(c.name)), CHARINDEX('_', REVERSE(LTRIM(RTRIM(c.name)))) - 1)) IS NOT NULL
+                   THEN LEFT(LTRIM(RTRIM(c.name)), LEN(LTRIM(RTRIM(c.name))) - CHARINDEX('_', REVERSE(LTRIM(RTRIM(c.name)))))
+                   ELSE LTRIM(RTRIM(c.name))
+                 END AS base_name
+          FROM dbo.collections c
+        ),
+        G AS (
+          SELECT id, name, base_name,
+                 MIN(id) OVER (PARTITION BY LOWER(base_name COLLATE Latin1_General_CI_AI)) AS keep_id
+          FROM C
+        )
+        UPDATE p SET p.collection_id = g.keep_id
+        FROM dbo.products p
+        JOIN G g ON g.id = p.collection_id
+        WHERE g.id <> g.keep_id;
+
+        DELETE c
+        FROM dbo.collections c
+        JOIN G g ON g.id = c.id
+        WHERE g.id <> g.keep_id
+          AND NOT EXISTS (SELECT 1 FROM dbo.products p WHERE p.collection_id = c.id);
+        """
+        self.execute(sql)
+
+    def dedupe_sprints(self):
+        sql = r"""
+        ;WITH C AS (
+          SELECT sp.id, sp.name,
+                 CASE
+                   WHEN RIGHT(LTRIM(RTRIM(sp.name)),1) BETWEEN '0' AND '9'
+                        AND CHARINDEX('_', REVERSE(LTRIM(RTRIM(sp.name)))) > 0
+                        AND TRY_CONVERT(int, RIGHT(LTRIM(RTRIM(sp.name)), CHARINDEX('_', REVERSE(LTRIM(RTRIM(sp.name)))) - 1)) IS NOT NULL
+                   THEN LEFT(LTRIM(RTRIM(sp.name)), LEN(LTRIM(RTRIM(sp.name))) - CHARINDEX('_', REVERSE(LTRIM(RTRIM(sp.name)))))
+                   ELSE LTRIM(RTRIM(sp.name))
+                 END AS base_name
+          FROM dbo.sprints sp
+        ),
+        G AS (
+          SELECT id, name, base_name,
+                 MIN(id) OVER (PARTITION BY LOWER(base_name COLLATE Latin1_General_CI_AI)) AS keep_id
+          FROM C
+        )
+        UPDATE p SET p.sprint_id = g.keep_id
+        FROM dbo.products p
+        JOIN G g ON g.id = p.sprint_id
+        WHERE g.id <> g.keep_id;
+
+        DELETE sp
+        FROM dbo.sprints sp
+        JOIN G g ON g.id = sp.id
+        WHERE g.id <> g.keep_id
+          AND NOT EXISTS (SELECT 1 FROM dbo.products p WHERE p.sprint_id = sp.id);
+        """
+        self.execute(sql)
+
+    def upsert_main_fabric_from_staging(self):
+        sql_materials = """
+        ;WITH M AS (
+            SELECT DISTINCT
+               COALESCE(NULLIF(LTRIM(RTRIM(material_code)),''),
+                        NULLIF(LTRIM(RTRIM(material_name)),'')
+               ) AS mcode,
+               NULLIF(LTRIM(RTRIM(material_name)),'') AS mname,
+               COALESCE(NULLIF(LTRIM(RTRIM(material_type)),''),'FABRIC') AS mtype,
+               COALESCE(NULLIF(LTRIM(RTRIM(unit)),'')      ,'m') AS unit
+            FROM dbo.stg_products
+            WHERE COALESCE(NULLIF(LTRIM(RTRIM(material_code)),''),
+                           NULLIF(LTRIM(RTRIM(material_name)),'')
+                  ) IS NOT NULL
+        )
+        MERGE dbo.materials AS t
+        USING (SELECT mcode, mname, mtype, unit FROM M) AS s
+          ON t.material_code = s.mcode
+        WHEN MATCHED THEN
+          UPDATE SET
+            t.material_name = COALESCE(s.mname, t.material_name),
+            t.material_type = COALESCE(s.mtype, t.material_type),
+            t.unit          = COALESCE(s.unit,  t.unit)
+        WHEN NOT MATCHED BY TARGET THEN
+          INSERT(material_code, material_name, material_type, unit)
+          VALUES(s.mcode, COALESCE(s.mname, s.mcode), s.mtype, s.unit);
+        """
+        self.execute(sql_materials)
+
+        rows = self.query("""
+            SELECT DISTINCT
+                p.product_code,
+                COALESCE(NULLIF(LTRIM(RTRIM(s.material_code)),''),
+                         NULLIF(LTRIM(RTRIM(s.material_name)),'')
+                ) AS mcode
+            FROM dbo.stg_products s
+            JOIN dbo.products p ON p.product_code = LTRIM(RTRIM(s.product_code))
+            WHERE COALESCE(NULLIF(LTRIM(RTRIM(s.material_code)),''),
+                           NULLIF(LTRIM(RTRIM(s.material_name)),'')
+                  ) IS NOT NULL
+        """)
+        if not rows:
+            return
+        with self._conn() as cn:
+            cur = cn.cursor()
+            for r in rows:
+                lines = json.dumps([{"material_code": r["mcode"], "per_unit_qty": None,
+                                     "wastage_pct": None, "is_main_fabric": 1}], ensure_ascii=False)
+                cur.execute("EXEC dbo.sp_bom_upsert ?, ?, ?, ?", r["product_code"], 1, None, lines)
+            cn.commit()
+
+    def product_full_table(
+        self,
+        kw: str | None = None,
+        status: str | None = None,
+        coll_id: int | None = None,
+        sprint_id: int | None = None,
+        prog_min: int = 0,
+        prog_max: int = 100,
+        created_from: str | None = None,
+        created_to: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict]:
+        def _obj_exists(name: str) -> bool:
+            return bool(self.query("SELECT 1 FROM sys.objects WHERE object_id=OBJECT_ID(?)", [name]))
+        def _col_exists(tbl: str, col: str) -> bool:
+            return bool(self.query("SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?", [tbl, col]))
+
+        has_prog    = _obj_exists("dbo.v_products_with_progress")
+        has_mf      = _obj_exists("dbo.v_product_main_fabric")
+        has_wo      = _obj_exists("dbo.v_work_orders")
+        has_created = _col_exists("dbo.products", "created_at")
+        has_updated = _col_exists("dbo.products", "updated_at")
+        has_collcode = _col_exists("dbo.collections", "code")
+
+        sel = [
+            "p.id",
+            "p.product_code",
+            "p.product_name",
+            "p.sku",
+            "p.status",
+            ("c.code AS collection_code" if has_collcode else "NULL AS collection_code"),
+            "c.name AS collection_name",
+            "sp.name AS sprint_name",
+            ("COALESCE(v.progress_pct,0) AS progress_pct" if has_prog else "CAST(0 AS INT) AS progress_pct"),
+            ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
+            ("mf.fabric_supplier_name" if has_mf else "NULL AS fabric_supplier_name"),
+            ("wo.planned_qty" if has_wo else "NULL AS planned_qty"),
+            ("wo.factory_name" if has_wo else "NULL AS factory_name"),
+            ("p.created_at" if has_created else "NULL AS created_at"),
+            ("p.updated_at" if has_updated else "NULL AS updated_at"),
+        ]
+
+        sql = [
+            f"SELECT TOP ({int(limit)}) " + ", ".join(sel),
+            "FROM dbo.products p",
+            "LEFT JOIN dbo.collections c ON c.id = p.collection_id",
+            "LEFT JOIN dbo.sprints sp ON sp.id = p.sprint_id",
+        ]
+        if has_prog:
+            sql.append("LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id")
+        if has_mf:
+            sql.append("LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id")
+        if has_wo:
+            # v_work_orders KHÔNG có product_id; lấy TOP 1 WO theo product_code
+            sql.append(
+                "OUTER APPLY ("
+                "  SELECT TOP (1) planned_qty, factory_name, planned_start "
+                "  FROM dbo.v_work_orders w "
+                "  WHERE w.product_code = p.product_code "
+                "  ORDER BY w.planned_start DESC"
+                ") wo"
+            )
+
+        where, args = ["1=1"], []
+        if kw and kw.strip():
+            like = f"%{kw.strip()}%"
+            where.append("(p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)")
+            args += [like, like, like]
+        if status:
+            where.append("p.status = ?"); args.append(status)
+        if coll_id:
+            where.append("p.collection_id = ?"); args.append(int(coll_id))
+        if sprint_id:
+            where.append("p.sprint_id = ?"); args.append(int(sprint_id))
+        if has_prog:
+            where.append("COALESCE(v.progress_pct,0) BETWEEN ? AND ?")
+            args += [int(prog_min), int(prog_max)]
+        if created_from:
+            where.append("p.created_at >= CAST(? AS date)"); args.append(created_from)
+        if created_to:
+            where.append("p.created_at < DATEADD(day, 1, CAST(? AS date))"); args.append(created_to)
+
+        sql.append("WHERE " + " AND ".join(where))
+        sql.append("ORDER BY " + ("p.updated_at DESC" if has_updated else "p.product_code"))
+        return self.query("\n".join(sql), args)
+
+    def apply_main_fabric_from_staging(self) -> int:
+        sql = r"""
+        SET NOCOUNT ON; DECLARE @n int = 0;
+
+        ------------------------------------------------------------
+        -- 1) Thu gom staging vào bảng biến @R
+        ------------------------------------------------------------
+        DECLARE @R TABLE(
+            rid int IDENTITY(1,1) PRIMARY KEY,
+            pid int NOT NULL,
+            product_code nvarchar(128) NULL,
+            mcode nvarchar(128) NULL,
+            mbase nvarchar(128) NULL,
+            mname nvarchar(255) NULL,
+            supname nvarchar(255) NULL,
+            sbase nvarchar(128) NULL
+        );
+
+        INSERT INTO @R(pid, product_code, mcode, mbase, mname, supname, sbase)
+        SELECT
+            p.id,
+            NULLIF(LTRIM(RTRIM(s.product_code)),''),
+            NULLIF(LTRIM(RTRIM(s.material_code)),''),
+            LEFT(REPLACE(REPLACE(REPLACE(UPPER(LTRIM(RTRIM(s.material_name))),' ', '_'),'(', ''),')',''), 64),
+            NULLIF(LTRIM(RTRIM(s.material_name)),''),
+            NULLIF(LTRIM(RTRIM(s.supplier_name)),''),
+            LEFT(REPLACE(REPLACE(REPLACE(UPPER(LTRIM(RTRIM(s.supplier_name))),' ', '_'),'(', ''),')',''), 64)
+        FROM dbo.stg_products s
+        JOIN dbo.products p
+          ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
+        WHERE COALESCE(NULLIF(LTRIM(RTRIM(s.material_code)),''),
+                       NULLIF(LTRIM(RTRIM(s.material_name)),'')
+              ) IS NOT NULL;
+
+        -- Tự sinh mcode nếu thiếu
+        UPDATE r SET r.mcode = CASE WHEN r.mbase IS NOT NULL AND r.mbase <> '' THEN r.mbase ELSE 'MAT' END
+        FROM @R r
+        WHERE r.mcode IS NULL OR r.mcode = '';
+
+        ------------------------------------------------------------
+        -- 2) Thêm supplier mới (KHÔNG dùng UDF/EXEC)  ← fix phạm vi biến
+        ------------------------------------------------------------
+        ;WITH NewSup AS (
+          SELECT DISTINCT r.sbase, r.supname
+          FROM @R r
+          WHERE r.supname IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM dbo.suppliers z
+              WHERE z.supplier_name COLLATE Latin1_General_CI_AI = r.supname COLLATE Latin1_General_CI_AI
+            )
+        ),
+        E_SUP AS (
+          SELECT
+            base = CASE
+                     WHEN supplier_code LIKE '%[_]%' AND TRY_CONVERT(int, PARSENAME(REPLACE(supplier_code,'_','.'),1)) IS NOT NULL
+                     THEN LEFT(supplier_code, LEN(supplier_code)-1-LEN(PARSENAME(REPLACE(supplier_code,'_','.'),1)))
+                     ELSE supplier_code
+                   END,
+            max_suffix = MAX(CASE
+                        WHEN supplier_code LIKE '%[_]%' AND TRY_CONVERT(int, PARSENAME(REPLACE(supplier_code,'_','.'),1)) IS NOT NULL
+                        THEN TRY_CONVERT(int, PARSENAME(REPLACE(supplier_code,'_','.'),1))
+                        ELSE 0 END)
+          FROM dbo.suppliers
+          GROUP BY CASE
+                     WHEN supplier_code LIKE '%[_]%' AND TRY_CONVERT(int, PARSENAME(REPLACE(supplier_code,'_','.'),1)) IS NOT NULL
+                     THEN LEFT(supplier_code, LEN(supplier_code)-1-LEN(PARSENAME(REPLACE(supplier_code,'_','.'),1)))
+                     ELSE supplier_code
+                   END
+        ),
+        SeqSup AS (
+          SELECT ns.*, ISNULL(e.max_suffix,0) AS max_suffix,
+                 ROW_NUMBER() OVER(PARTITION BY ns.sbase ORDER BY ns.supname) AS rn
+          FROM NewSup ns
+          LEFT JOIN E_SUP e ON e.base = ns.sbase
+        )
+        INSERT INTO dbo.suppliers(supplier_code, supplier_name)
+        SELECT
+          CASE WHEN max_suffix=0 AND rn=1 THEN sbase
+               ELSE sbase + '_' + CAST(max_suffix + rn AS nvarchar(10)) END,
+          supname
+        FROM SeqSup;
+
+        ------------------------------------------------------------
+        -- 3) Thêm material mới + gán default supplier nếu có
+        ------------------------------------------------------------
+        ;WITH R1 AS (
+          SELECT
+            r.mcode,
+            material_name = COALESCE(MAX(NULLIF(r.mname,'')), r.mcode),
+            supplier_id   = MAX(s.id)
+          FROM @R r
+          LEFT JOIN dbo.suppliers s
+            ON r.supname IS NOT NULL
+           AND s.supplier_name COLLATE Latin1_General_CI_AI = r.supname COLLATE Latin1_General_CI_AI
+          GROUP BY r.mcode
+        )
+        INSERT INTO dbo.materials(material_code, material_name, material_type, unit, default_supplier_id)
+        SELECT r1.mcode, r1.material_name, N'FABRIC', N'm', r1.supplier_id
+        FROM R1 r1
+        WHERE NOT EXISTS (SELECT 1 FROM dbo.materials m WHERE m.material_code = r1.mcode);
+
+        UPDATE m SET m.default_supplier_id = s.id
+        FROM dbo.materials m
+        JOIN @R r ON r.mcode = m.material_code
+        JOIN dbo.suppliers s
+          ON r.supname IS NOT NULL
+         AND s.supplier_name COLLATE Latin1_General_CI_AI = r.supname COLLATE Latin1_General_CI_AI
+        WHERE m.default_supplier_id IS NULL;
+
+        ------------------------------------------------------------
+        -- 4) Đảm bảo có BOM active và cắm vải chính
+        ------------------------------------------------------------
+        INSERT INTO dbo.product_boms(product_id, version_no, is_active, note)
+        SELECT r.pid, 1, 1, N'Auto from Excel import'
+        FROM @R r
+        WHERE NOT EXISTS (SELECT 1 FROM dbo.product_boms b WHERE b.product_id = r.pid AND b.is_active = 1);
+
+        DECLARE @RB TABLE(pid int, bom_id int, mid int);
+        INSERT INTO @RB(pid, bom_id, mid)
+        SELECT r.pid, b.id, m.id
+        FROM @R r
+        JOIN dbo.product_boms b ON b.product_id = r.pid AND b.is_active = 1
+        JOIN dbo.materials m ON m.material_code = r.mcode;
+
+        MERGE dbo.product_bom_lines AS t
+        USING (SELECT DISTINCT bom_id, mid FROM @RB) AS s
+          ON t.bom_id = s.bom_id AND t.material_id = s.mid
+        WHEN MATCHED THEN
+          UPDATE SET
+            is_main_fabric = 1,
+            per_unit_qty   = COALESCE(t.per_unit_qty, 1.0),  -- ép mặc định nếu đang NULL
+            wastage_pct    = COALESCE(t.wastage_pct, 0)
+        WHEN NOT MATCHED THEN
+          INSERT(bom_id, material_id, per_unit_qty, wastage_pct, is_main_fabric)
+          VALUES(s.bom_id, s.mid, 1.0, 0, 1);                -- thay NULL → 1.0
+
+        -- Chỉ còn 1 vải chính mỗi BOM
+        UPDATE x SET is_main_fabric = 0
+        FROM dbo.product_bom_lines x
+        JOIN @RB s ON s.bom_id = x.bom_id
+        WHERE x.is_main_fabric = 1 AND x.material_id <> s.mid;
+
+        SELECT @n = COUNT(DISTINCT pid) FROM @RB;
+        SELECT @n;
+        """
+        cur = self._ensure_cursor()
+        cur.execute(sql)
+        n = int((cur.fetchone() or [0])[0])
+        self.cnxn.commit()
+        return n

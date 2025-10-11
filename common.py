@@ -293,6 +293,11 @@ def apply_theme(app, name: str):
 
 class EventBus(QObject):
     data_changed = Signal(str, str, list, dict)  # entity, action, ids, fields
+    
+    def notify(self, scope="app", action="refresh", ids=None, meta=None):
+        if ids is None: ids=[]
+        if meta is None: meta={}
+        self.data_changed.emit(scope, action, ids, meta)
 
 BUS = EventBus()
 

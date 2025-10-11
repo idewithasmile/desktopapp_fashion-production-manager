@@ -19,7 +19,12 @@ def _from_db_url(db_url: str) -> str:
     pwd = unquote_plus(u.password) if u.password else None
     host = u.hostname or "localhost"
     port = f",{u.port}" if u.port else ""
-    database = (u.path or "/").lstrip("/") or "master"
+    import os
+    database = (u.path or "/").lstrip("/")
+    if not database:
+        database = os.getenv("DB_NAME", "FashionDB")  # fallback cứng
+    if database.lower() == "master":
+        database = os.getenv("DB_NAME", "FashionDB")  # không cho dùng master
     q = {k: unquote_plus(v[0]) for k, v in parse_qs(u.query).items()}
     driver = q.pop("driver", "ODBC Driver 18 for SQL Server")
     creds = f"UID={user};PWD={pwd}" if user and pwd else "Trusted_Connection=yes"

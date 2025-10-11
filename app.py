@@ -279,6 +279,7 @@ if __name__ == "__main__":
             pass
     apply_theme(app, PREFS.get("theme"))  # đã chuẩn hoá tại Prefs.get
     w = MainWindow(); w.show()
+    app.aboutToQuit.connect(lambda: w.db.close() if w.db else None)
     sys.exit(app.exec())
 
 # Helper to resolve asset path (supports PyInstaller)

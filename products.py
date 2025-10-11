@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Any
 from PySide6.QtCore import Qt, QSize, QDate, QTimer, QObject, QEvent
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
@@ -7,18 +7,29 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout, QSizePolicy, QAbstractScrollArea,
     QAbstractSpinBox, QCalendarWidget
 )
-from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader, QPalette
+from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader, QPalette, QFont, QColor
 from PySide6.QtWidgets import QHeaderView
 from PySide6.QtCore import QBuffer, QByteArray
 from db import DatabaseManager
 from models import ProductInfo
 from common import STATUSES, PREFS, BUS, STATUS_COLORS as _STATUS_COLORS_BASE, scale_into_box, pm_from_blob_safe
 from mimetypes import guess_type
-import io, unicodedata, os
+import pyodbc
+import pandas as pd
+import io, unicodedata, os, math, re
 try:
     import xlsxwriter
 except ImportError:
     xlsxwriter = None
+
+# --- normalize & fuzzy ---
+try:
+    from rapidfuzz import process, fuzz
+    RAPIDFUZZ_AVAILABLE = True
+except ImportError:
+    RAPIDFUZZ_AVAILABLE = False
+    process = None
+    fuzz = None
 
 # Hằng số mặc định cho tiến độ
 PROG_MIN_DEFAULT = 0
@@ -133,8 +144,218 @@ def normalize_status(v: str) -> tuple[str, str]:
         return k, STATUS_VI[k]
     return s, s
 
+# Safe image loader to avoid libpng spam when blobs are corrupt
+def pm_from_blob_safe(blob) -> QPixmap:  # override imported name locally
+    if not blob:
+        return QPixmap()
+    try:
+        ba = QByteArray(bytes(blob))
+        buf = QBuffer(); buf.setData(ba); buf.open(QBuffer.ReadOnly)
+        rdr = QImageReader(buf)
+        img = rdr.read()
+        if img.isNull():
+            return QPixmap()
+        return QPixmap.fromImage(img)
+    except Exception:
+        return QPixmap()
+
 def _pm_from_blob(blob) -> QPixmap:
     return pm_from_blob_safe(blob)
+
+# Helper ép ô Excel về chuỗi an toàn (dùng chung)
+def _cell_str(v: Any) -> str:
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        try:
+            # Treat NaN/Inf as empty
+            if math.isnan(v) or math.isinf(v):
+                return ""
+        except Exception:
+            pass
+        return str(int(v)) if v.is_integer() else str(v)
+    return str(v).strip()
+
+def _xlsx_number_or_none(v: Any):
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+def _int_or_none(v):
+    s = _cell_str(v)
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except Exception:
+        return None
+
+def _is_na(v):
+    try:
+        import pandas as pd
+        return pd.isna(v)
+    except Exception:
+        return v is None
+
+def canon(s: str) -> str:
+    s = "" if _is_na(s) else str(s).strip()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.lower()
+    s = re.sub(r"[\W_]+", " ", s)           # bỏ ký tự lạ
+    return " ".join(s.split())               # gộp khoảng trắng
+
+class FuzzyIndex:
+    def __init__(self, records, key_fn, id_fn):
+        # records: list[dict] từ DB
+        self._by_id = {}
+        self._choices = []   # [(canon_name, id, raw_name)]
+        for r in records:
+            rid = id_fn(r); nm = key_fn(r)
+            if not rid or not nm: continue
+            can = canon(nm)
+            self._by_id[rid] = r
+            self._choices.append((can, rid, nm))
+
+    def match(self, q: str, *, min_score: int = 90):
+        if not RAPIDFUZZ_AVAILABLE:
+            return None
+        qcan = canon(q)
+        if not qcan: return None
+        # tìm best bằng RapidFuzz process.extractOne
+        # scorer dùng token_set_ratio để chịu đổi trật tự từ.
+        cand = process.extractOne(
+            qcan,
+            [c[0] for c in self._choices],
+            scorer=fuzz.token_set_ratio
+        )
+        if not cand: return None
+        score = cand[1]; idx = cand[2]
+        if score < min_score: return None
+        can, rid, raw = self._choices[idx]
+        return {"id": rid, "name": raw, "score": score}
+
+def _norm_header(s: str) -> str:
+    import unicodedata
+    s = (s or "").strip().lower()
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.split())
+
+_EXPECT = {
+    "anh": "Ảnh", "ma": "Mã", "ten": "Tên", "sku": "SKU",
+    "trang thai": "Trạng thái", "tien do": "Tiến độ",
+    "bo suu tap": "Bộ sưu tập", "sprint": "Sprint",
+    "vai chinh": "Vải chính", "nha cc vai": "Nhà CC vải",
+    "ke hoach sx": "Kế hoạch SX", "xuong": "Xưởng",
+    "ton kho": "Tồn kho", "tao luc": "Tạo lúc", "cap nhat": "Cập nhật",
+}
+
+def _read_excel_frame(path: str):
+    import pandas as pd  # type: ignore
+    df = pd.read_excel(path, dtype=object)
+    cmap = {_norm_header(c): c for c in df.columns}
+    for k in ["ma", "ten"]:
+        if k not in cmap:
+            raise ValueError(f"Thiếu cột: '{_EXPECT.get(k, k)}'")
+    return df, cmap
+
+def _slug_code(s: str, maxlen: int = 40) -> str | None:
+    s = _cell_str(s)
+    if not s: return None
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.upper().replace(" ", "_")
+    s = "".join(ch for ch in s if ch.isalnum() or ch == "_")
+    s = s[:maxlen]
+    return s or None
+
+def _table_cols(db, full_name: str) -> set[str]:
+    try:
+        rows = db.query("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(?)", [full_name])
+        return {str(r["name"]).lower() for r in rows}
+    except Exception:
+        return set()
+
+def _safe_code(self, base: str, table: str, col_code: str="code", maxlen: int=32) -> str:
+    base = "".join(ch for ch in (base or "").upper().replace(" ", "_") if ch.isalnum() or ch == "_") or "X"
+    base = base[:maxlen]
+    code = base; i = 1
+    while self._first(f"SELECT 1 FROM {table} WHERE {col_code}=?", [code]):
+        suf = f"_{i}"
+        code = (base[:maxlen-len(suf)] + suf); i += 1
+    return code
+
+def _insert_and_get_id(self, sql: str, params):
+    # dùng OUTPUT inserted.id để lấy id ngay.
+    row = self._first(sql, params)
+    return int(row["id"]) if row and row.get("id") is not None else None
+
+def get_or_create_collection(self, name: str) -> int | None:
+    nm = canon(name)
+    if not nm: return None
+    rows = self.db.query("SELECT id, name FROM dbo.collections", [])
+    fx = FuzzyIndex(rows, key_fn=lambda r: r["name"], id_fn=lambda r: int(r["id"]))
+    m = fx.match(name, min_score=93)  # gần như trùng
+    if m: return int(m["id"])
+    code = self._safe_code(name, "dbo.collections", "code")
+    return self._insert_and_get_id(
+        "INSERT INTO dbo.collections(code,name) OUTPUT inserted.id AS id VALUES(?,?)",
+        [code, name])
+
+def get_or_create_supplier(self, name: str) -> int | None:
+    nm = canon(name)
+    if not nm: return None
+    rows = self.db.query("SELECT id, supplier_name FROM dbo.suppliers", [])
+    fx = FuzzyIndex(rows, key_fn=lambda r: r["supplier_name"], id_fn=lambda r: int(r["id"]))
+    m = fx.match(name, min_score=90)
+    if m: return int(m["id"])
+    return self._insert_and_get_id(
+        "INSERT INTO dbo.suppliers(supplier_name) OUTPUT inserted.id AS id VALUES(?)",
+        [name])
+
+def get_or_create_material(self, name_or_code: str, supplier_name: str|None=None) -> str | None:
+    s = (name_or_code or "").strip()
+    if not s: return None
+    # ưu tiên trùng code
+    r = self._first("SELECT material_code FROM dbo.materials WHERE material_code=?", [s])
+    if r: return r["material_code"]
+    # fuzzy theo tên
+    rows = self.db.query("SELECT material_code, material_name FROM dbo.materials", [])
+    fx = FuzzyIndex(rows, key_fn=lambda r: r["material_name"], id_fn=lambda r: r["material_code"])
+    m = fx.match(s, min_score=90)
+    if m: return m["id"]
+    # tạo mới
+    sup_id = self.get_or_create_supplier(supplier_name) if supplier_name else None
+    mcode = self._safe_code(s, "dbo.materials", "material_code")
+    if sup_id and self._col_exists("dbo.materials", "supplier_id"):
+        self.db.execute("INSERT INTO dbo.materials(material_code, material_name, supplier_id) VALUES(?,?,?)",
+                        [mcode, s, int(sup_id)])
+    else:
+        self.db.execute("INSERT INTO dbo.materials(material_code, material_name) VALUES(?,?)",
+                        [mcode, s])
+    return mcode
+
+def get_or_create_factory(self, name: str) -> int | None:
+    if not name: return None
+    # tên cột khác nhau giữa DB: 'name' hoặc 'factory_name'
+    name_col = "name" if self._col_exists("dbo.factories", "name") \
+              else ("factory_name" if self._col_exists("dbo.factories", "factory_name") else None)
+    if not name_col: return None
+    rows = self.db.query(f"SELECT id, {name_col} AS nm FROM dbo.factories", [])
+    fx = FuzzyIndex(rows, key_fn=lambda r: r["nm"], id_fn=lambda r: int(r["id"]))
+    m = fx.match(name, min_score=90)
+    if m: return int(m["id"])
+    return self._insert_and_get_id(
+        f"INSERT INTO dbo.factories({name_col}) OUTPUT inserted.id AS id VALUES(?)",
+        [name])
 
 class NewCollectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -525,7 +746,7 @@ class ProductListWidget(QWidget):
         if self._reentrant:
             return
         row = item.row()
-        pid = int(self.tbl.item(row, 1).data(Qt.UserRole))  # ID lưu ở cột “Mã”
+        pid = int(self.tbl.item(row, 1).data(Qt.UserRole))  # ID lưu ở cột "Mã"
         col = item.column()
         field_map = {2: "product_name", 3: "sku"}  # khớp tiêu đề cột hiện có, tránh sửa code/status tại bảng
         if col not in field_map:
@@ -541,7 +762,7 @@ class ProductListWidget(QWidget):
     def _row_id(self, row: int) -> int:
         if row < 0:
             return -1
-        it = self.tbl.item(row, 1)  # đọc từ cột “Mã”
+        it = self.tbl.item(row, 1)  # đọc từ cột "Mã"
         v = it.data(Qt.UserRole) if it else None
         return int(v) if v is not None else -1
 
@@ -556,6 +777,81 @@ class ProductListWidget(QWidget):
         m.addAction(act_edit); m.addAction(act_del)
         m.exec(self.tbl.viewport().mapToGlobal(pos))
 
+
+class ProductImportErrorsDialog(QDialog):
+    def __init__(self, imported_ok: int, errors: list[tuple[int, str, str]], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Kết quả import Excel")
+        self.resize(640, 420)
+        v = QVBoxLayout(self)
+        lbl = QLabel(f"Đã import thành công: {imported_ok} dòng. Lỗi: {len(errors)} dòng.")
+        v.addWidget(lbl)
+        tbl = QTableWidget(len(errors), 3, self); self.tbl = tbl
+        tbl.setHorizontalHeaderLabels(["Dòng", "Mã sản phẩm", "Lý do"])
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        tbl.verticalHeader().setVisible(False)
+        for i,(row_no, code, reason) in enumerate(errors):
+            tbl.setItem(i, 0, QTableWidgetItem(str(row_no)))
+            tbl.setItem(i, 1, QTableWidgetItem(code))
+            tbl.setItem(i, 2, QTableWidgetItem(reason))
+        v.addWidget(tbl, 1)
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        btns.rejected.connect(self.reject); btns.accepted.connect(self.accept)
+        btns.button(QDialogButtonBox.Close).setText("Đóng")
+        v.addWidget(btns)
+
+class ProductConflictDialog(QDialog):
+    """So sánh thông tin cũ vs mới cho một sản phẩm khi trùng mã.
+       Thuộc tính: apply (bool), apply_all (bool)."""
+    def __init__(self, code: str, old: dict, new: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Xử lý trùng mã: {code}")
+        self.apply = False
+        self.apply_all = False
+
+        fields = [
+            ("collection_name", "Bộ sưu tập"),
+            ("main_fabric",     "Vải chính"),
+            ("fabric_supplier", "Nhà CC vải"),
+            ("planned_qty",     "Kế hoạch SX"),
+            ("factory_name",    "Xưởng"),
+            ("onhand_qty",      "Tồn kho"),
+        ]
+        lay = QGridLayout(self)
+        hdr = QFont(); hdr.setBold(True)
+        l0 = QLabel("Thuộc tính"); l1 = QLabel("Cũ"); l2 = QLabel("Mới")
+        for w in (l0, l1, l2): w.setFont(hdr)
+        lay.addWidget(l0, 0, 0); lay.addWidget(l1, 0, 1); lay.addWidget(l2, 0, 2)
+
+        row = 1
+        for key, label in fields:
+            o = old.get(key, "")
+            n = new.get(key, "")
+            lay.addWidget(QLabel(label), row, 0)
+            it_old = QLabel("" if o is None else str(o))
+            it_new = QLabel("" if n is None else str(n))
+            if (str(o) or "") != (str(n) or "") and (n is not None and n != ""):
+                it_new.setStyleSheet("color:#DC2626; font-weight:600;")
+            lay.addWidget(it_old, row, 1); lay.addWidget(it_new, row, 2)
+            row += 1
+
+        bb = QDialogButtonBox(self)
+        btn_skip  = bb.addButton("Bỏ qua", QDialogButtonBox.RejectRole)
+        btn_apply = bb.addButton("Cập nhật", QDialogButtonBox.AcceptRole)
+        btn_all   = bb.addButton("Cập nhật tất cả", QDialogButtonBox.ActionRole)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        btn_all.clicked.connect(self._ok_all)
+        lay.addWidget(bb, row, 0, 1, 3)
+
+    def _ok(self):
+        self.apply = True
+        self.accept()
+
+    def _ok_all(self):
+        self.apply = True
+        self.apply_all = True
+        self.accept()
 
 class ProductsManagementWidget(QWidget):
     def __init__(self, db: DatabaseManager):
@@ -577,6 +873,134 @@ class ProductsManagementWidget(QWidget):
         hdr = self.tbl.horizontalHeader()
         hdr.sectionClicked.connect(self._on_header_click)
         self.tbl.setSortingEnabled(True)
+
+    def _first(self, sql: str, params=None):
+        rows = self.db.query(sql, params or [])
+        return rows[0] if rows else None
+
+    def _col_exists(self, table: str, col: str) -> bool:
+        return bool(self.db.query(
+            "SELECT 1 FROM sys.columns WHERE name=? AND object_id=OBJECT_ID(?)",
+            [col, table]
+        ))
+
+    def _safe_code(self, base: str, table: str, col_code: str = "code", maxlen: int = 32) -> str:
+        import unicodedata
+        s = (base or "").strip()
+        s = unicodedata.normalize("NFD", s)
+        s = "".join(ch for ch in s if not unicodedata.combining(ch))
+        s = s.upper().replace(" ", "_")
+        code = "".join(ch for ch in s if ch.isalnum() or ch == "_") or "X"
+        code = code[:maxlen]
+        sql = f"SELECT 1 FROM {table} WHERE {col_code}=?"
+        cur = code; i = 1
+        while self.db.query(sql, [cur]):
+            suf = f"_{i}"; cur = code[: maxlen - len(suf)] + suf; i += 1
+        return cur
+
+    def _insert_and_get_id(self, sql: str, params):
+        rows = self.db.query(sql, params or [])
+        row = rows[0] if rows else None
+        return int(row["id"]) if row and row.get("id") is not None else None
+
+    def get_or_create_supplier(self, name: str) -> int | None:
+        name = "" if name is None else str(name).strip()
+        if not name: return None
+        r = self._first("SELECT id FROM dbo.suppliers WHERE supplier_name=?", [name])
+        if r: return int(r["id"])
+        # luôn cấp mã vì nhiều DB set NOT NULL cho mã NCC
+        sup_code_col = "supplier_code" if self._col_exists("dbo.suppliers", "supplier_code") else ("code" if self._col_exists("dbo.suppliers","code") else None)
+        cols, vals = ["supplier_name"], [name]
+        if sup_code_col:
+            sup_code = self._safe_code(name, "dbo.suppliers", sup_code_col)
+            cols.append(sup_code_col); vals.append(sup_code)
+        placeholders = ",".join(["?"] * len(vals))
+        row = self._first(f"INSERT INTO dbo.suppliers({','.join(cols)}) OUTPUT inserted.id AS id VALUES({placeholders})", vals)
+        return int(row["id"]) if row else None
+
+    def _material_type_meta(self):
+        r = self._first(
+            "SELECT DATA_TYPE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='materials' AND COLUMN_NAME='material_type'"
+        )
+        if not r: return (None, True)  # không có cột
+        dt = (r.get("DATA_TYPE") or "").lower()
+        nullable = str(r.get("IS_NULLABLE") or "").upper() == "YES"
+        return (dt, nullable)
+
+    def _material_type_default(self, data_type: str):
+        # số -> 1, còn lại -> 'FABRIC'
+        return 1 if data_type in ("int","bigint","smallint","tinyint","numeric","decimal","float","real") else "FABRIC"
+
+    def get_or_create_material(self, name_or_code: str, supplier_name: str | None = None) -> str | None:
+        s = (name_or_code or "").strip()
+        if not s:
+            return None
+
+        r = self._first("SELECT material_code FROM dbo.materials WHERE material_code=?", [s])
+        if r:
+            return r["material_code"]
+        r = self._first("SELECT material_code FROM dbo.materials WHERE material_name=?", [s])
+        if r:
+            return r["material_code"]
+
+        mcode  = self._safe_code(s, "dbo.materials", "material_code")
+        sup_id = self.get_or_create_supplier(supplier_name) if supplier_name else None
+
+        # cột hiện có trong dbo.materials
+        cols_in_db = {str(r["name"]).lower() for r in self.db.query(
+            "SELECT name FROM sys.columns WHERE object_id=OBJECT_ID('dbo.materials')", []
+        )}
+
+        # xác định material_type và giá trị mặc định hợp lệ
+        has_mtype = "material_type" in cols_in_db
+        mtype_val = None
+        if has_mtype:
+            meta = self._first(
+                "SELECT DATA_TYPE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS "
+                "WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='materials' AND COLUMN_NAME='material_type'"
+            )
+            dt = (meta.get("DATA_TYPE") or "").lower() if meta else ""
+            nullable = str(meta.get("IS_NULLABLE") or "").upper() == "YES" if meta else True
+            # luôn truyền để tránh NULL
+            mtype_val = 1 if dt in ("int","bigint","smallint","tinyint","numeric","decimal","float","real") else "FABRIC"
+
+        cols = ["material_code", "material_name"]
+        vals = [mcode, s]
+        if "supplier_id" in cols_in_db and sup_id is not None:
+            cols.append("supplier_id"); vals.append(int(sup_id))
+        if has_mtype:
+            cols.append("material_type"); vals.append(mtype_val)
+
+        placeholders = ",".join(["?"] * len(vals))
+        sql = f"INSERT INTO dbo.materials({','.join(cols)}) VALUES({placeholders})"
+        self.db.execute(sql, vals)
+
+        return mcode
+
+    def get_or_create_collection(self, name: str) -> int | None:
+        name = (name or "").strip()
+        if not name: return None
+        r = self._first("SELECT id FROM dbo.collections WHERE name=?", [name])
+        if r: return int(r["id"])
+        row_id = self._insert_and_get_id(
+            "INSERT INTO dbo.collections(code,name) OUTPUT inserted.id AS id VALUES(?,?)",
+            [self._safe_code(name, "dbo.collections", "code"), name]
+        )
+        return row_id
+
+    def get_or_create_factory(self, name: str) -> int | None:
+        name = (name or "").strip()
+        if not name: return None
+        name_col = "name" if self._col_exists("dbo.factories","name") else ("factory_name" if self._col_exists("dbo.factories","factory_name") else None)
+        if not name_col: return None
+        r = self._first(f"SELECT id FROM dbo.factories WHERE {name_col}=?", [name])
+        if r: return int(r["id"])
+        row_id = self._insert_and_get_id(
+            f"INSERT INTO dbo.factories({name_col}) OUTPUT inserted.id AS id VALUES(?)",
+            [name]
+        )
+        return row_id
 
     def _ui(self):
         root = QVBoxLayout(self)
@@ -1184,7 +1608,7 @@ class ProductsManagementWidget(QWidget):
             QMessageBox.warning(self, "Thiếu thư viện", "Cần cài: pip install xlsxwriter")
             return
 
-        wb = xlsxwriter.Workbook(path)
+        wb = xlsxwriter.Workbook(path, {"nan_inf_to_errors": True})
         ws = wb.add_worksheet("SanPham")
 
         # formats
@@ -1214,17 +1638,30 @@ class ProductsManagementWidget(QWidget):
                 try:
                     if isinstance(val, str) and val.strip().endswith("%"):
                         out = float(val.strip().rstrip("%")) / 100.0
-                        fmt = f_pct
+                        num = _xlsx_number_or_none(out)
+                        if num is None:
+                            ws.write(i + 1, j, "", f_txt)
+                        else:
+                            ws.write_number(i + 1, j, num, f_pct)
                         wrote_num = True
+                        fmt = f_pct
                     else:
                         out = float(val.replace(",", ""))  # hỗ trợ số có dấu phẩy
-                        fmt = f_num
+                        num = _xlsx_number_or_none(out)
+                        if num is None:
+                            ws.write(i + 1, j, "", f_txt)
+                        else:
+                            ws.write_number(i + 1, j, num, f_num)
                         wrote_num = True
+                        fmt = f_num
                 except Exception:
-                    pass
+                    # not a number, write as text
+                    ws.write(i + 1, j, out, f_txt)
 
-                ws.write(i + 1, j, out, fmt)
-                max_len[j] = max(max_len[j], len(str(val if not wrote_num else out)))
+                if not wrote_num:
+                    max_len[j] = max(max_len[j], len(str(val)))
+                else:
+                    max_len[j] = max(max_len[j], len(str(out)))
 
         # width
         for j, w in enumerate(max_len):
@@ -1233,151 +1670,281 @@ class ProductsManagementWidget(QWidget):
         wb.close()
         QMessageBox.information(self, "Hoàn tất", f"Đã xuất: {path}")
 
-    def import_excel_products(self):
+    def _table_cols(self, full_name: str) -> set[str]:
         try:
-            import pandas as pd
-        except ImportError:
-            QMessageBox.warning(self, "Thiếu thư viện", "Cần cài pandas"); return
+            rows = self.db.query(
+                "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(?)", [full_name]
+            )
+            return {str(r["name"]).lower() for r in rows}
+        except Exception:
+            return set()
 
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn Excel", "", "Excel (*.xlsx *.xls)")
-        if not path:
-            return
+    # --- helpers: kiểm tra tồn tại cột/bảng ---
+    def _col_exists(self, table: str, col: str) -> bool:
+        sql = "SELECT 1 FROM sys.columns WHERE name=? AND object_id=OBJECT_ID(?)"
+        return bool(self.db.query(sql, [col, table]))
 
+    def _first(self, sql: str, params=None):
+        rows = self.db.query(sql, params or [])
+        return rows[0] if rows else None
+
+    # --- snapshot an toàn, không gọi cột ảo ---
+    def _snapshot_product(self, code: str) -> dict:
+        base = self._first(
+            "SELECT TOP 1 id AS pid, product_code, product_name, sku, status "
+            "FROM dbo.products WHERE product_code=?", [code]
+        )
+        if not base:
+            return {}
+        pid = int(base["pid"])
+        snap = dict(base)
+
+        # Bộ sưu tập
+        if self._col_exists("dbo.products", "collection_id"):
+            r = self._first(
+                "SELECT c.name AS collection_name "
+                "FROM dbo.products p JOIN dbo.collections c ON c.id=p.collection_id "
+                "WHERE p.id= ?", [pid]
+            )
+            snap["collection_name"] = r.get("collection_name") if r else None
+        
+        # Sprint
+        if self._col_exists("dbo.products", "sprint_id"):
+            r = self._first(
+                "SELECT s.name AS sprint_name "
+                "FROM dbo.products p JOIN dbo.sprints s ON s.id=p.sprint_id "
+                "WHERE p.id= ?", [pid]
+            )
+            snap["sprint_name"] = r.get("sprint_name") if r else None
+
+        # Vải chính + NCC: dùng API đã có để không phụ thuộc schema
         try:
-            df = pd.read_excel(path)
-        except Exception as e:
-            QMessageBox.critical(self, "Lỗi đọc Excel", str(e)); return
+            mfs = self.db.product_main_fabric(pid)
+            if mfs:
+                snap["main_fabric_code"]   = mfs[0].get("material_code")
+                snap["fabric_supplier_name"] = mfs[0].get("fabric_supplier_name")
+        except Exception:
+            pass
 
-        import unicodedata, os
-        def norm(s: str) -> str:
-            s = ("" if s is None else str(s)).strip().lower()
-            s = unicodedata.normalize("NFD", s)
-            s = "".join(ch for ch in s if not unicodedata.combining(ch))
-            return " ".join(s.split())
+        # Kế hoạch SX
+        if self._col_exists("dbo.products", "planned_qty"):
+            r = self._first("SELECT planned_qty FROM dbo.products WHERE id=?", [pid])
+            snap["planned_qty"] = r.get("planned_qty") if r else None
 
-        # map cột
-        cmap = {norm(c): c for c in df.columns}
-        need = ["ma", "ten"]  # bắt buộc
-        if not all(k in cmap for k in need):
-            QMessageBox.warning(self, "Sai định dạng",
-                                "Thiếu cột bắt buộc: 'Mã', 'Tên'"); return
+        # Xưởng
+        if self._col_exists("dbo.products", "factory_id"):
+            r = self._first("SELECT factory_id FROM dbo.products WHERE id=?", [pid])
+            fid = r.get("factory_id") if r else None
+            if fid:
+                # tên cột trong bảng xưởng có thể là 'name' hoặc 'factory_name'
+                name_col = "name" if self._col_exists("dbo.factories", "name") \
+                          else ("factory_name" if self._col_exists("dbo.factories", "factory_name") else None)
+                if name_col:
+                    r2 = self._first(f"SELECT {name_col} AS factory_name FROM dbo.factories WHERE id=?", [int(fid)])
+                    snap["factory_name"] = r2.get("factory_name") if r2 else None
 
-        col_img   = cmap.get("anh")            # tùy chọn
-        col_code  = cmap["ma"]
-        col_name  = cmap["ten"]
-        col_sku   = cmap.get("sku")
-        col_stat  = cmap.get("trang thai")
-        col_prog  = cmap.get("tien do")        # bỏ qua
-        col_coll  = cmap.get("bo suu tap")
-        col_sprint= cmap.get("sprint")
-        col_fabric= cmap.get("vai chinh")
-        col_sup   = cmap.get("nha cc vai")     # không ghi thẳng, để hiển thị từ view
-        # các cột khác: "ke hoach sx","xuong","ton kho","tao luc","cap nhat" -> bỏ qua
+        return snap
 
-        # build từ điển tra cứu
-        colls = self.db.list_collections()
-        coll_by = {}
-        for r in colls:
-            coll_by[norm(r["code"])] = int(r["id"])
-            coll_by[norm(r["name"])] = int(r["id"])
-
-        sprints = {norm(r["code"]): int(r["id"]) for r in self.db.list_sprints()}
-        sprints.update({norm(r["name"]): int(r["id"]) for r in self.db.list_sprints()})
-
-        mats = {norm(m["material_code"]): m for m in self.db.list_materials()}
-        mats.update({norm(m["material_name"]): m for m in self.db.list_materials()})
-
-        base_dir = os.path.dirname(path)
-
-        from typing import Optional
-        def get_coll_id(v: Optional[str]) -> Optional[int]:
-            if not v: return None
-            k = norm(v)
-            if k in coll_by: return coll_by[k]
-            # tự tạo nếu chưa có: code từ tên
-            code = "".join(ch for ch in (v or "").upper() if ch.isalnum() or ch == "_")
-            code = code.replace(" ", "_")[:32] or "COLL"
-            try:
-                self.db.collection_create(code, str(v).strip())
-                # reload map
-                colls2 = self.db.list_collections()
-                for r in colls2:
-                    coll_by[norm(r["code"])] = int(r["id"])
-                    coll_by[norm(r["name"])] = int(r["id"])
-                return coll_by.get(norm(v)) or coll_by.get(norm(code))
-            except Exception:
-                return None
-
-        def get_sprint_id(v: Optional[str]) -> Optional[int]:
-            if not v: return None
-            return sprints.get(norm(v))
-
-        # chuẩn hoá trạng thái
-        from typing import Tuple
-        def to_status_code(v: Optional[str]) -> str:
-            if not v: return "IDEATION"
-            code, _label = normalize_status(str(v))
-            return code or "IDEATION"
-
-        imported = 0; with_image = 0; with_fabric = 0
-
-        for _, row in df.iterrows():
-            code = str(row.get(col_code) or "").strip()
-            if not code:
+    def _diff_for_dialog(self, old: dict, new_cand: dict) -> tuple[list[str], dict]:
+        needs: list[str] = []
+        out: dict = {}
+        for k, v in new_cand.items():
+            vv = v.strip() if isinstance(v, str) else v
+            if vv is None or (isinstance(vv, str) and vv == ""):
                 continue
-            name = str(row.get(col_name) or "").strip() or code
-            sku = str(row.get(col_sku) or "").strip() if col_sku else None
-            status = to_status_code(row.get(col_stat) if col_stat else "IDEATION")
-            coll_id = get_coll_id(row.get(col_coll)) if col_coll else None
-            spr_id  = get_sprint_id(row.get(col_sprint)) if col_sprint else None
+            out[k] = vv
+            if str(vv) != str(old.get(k, "")):
+                needs.append(k)
+        return needs, out
 
-            # upsert sản phẩm
-            try:
-                self.db.upsert_product(code, name, sku or None, status, coll_id, spr_id, None)
-                imported += 1
-            except Exception as e:
-                # tiếp tục dòng sau nếu lỗi đơn lẻ
-                continue
+    def _build_new_payload(self, excel_row: dict) -> dict:
+        def g(col):
+            return _cell_str(excel_row.get(col)) if col else ""
+        return {
+            "collection_name": (g(getattr(self, "col_coll", None)) or None),
+            "sprint_name":    (g(getattr(self, "col_sprint", None)) or None),
+            "main_fabric":     (g(getattr(self, "col_main_fabric", None)) or None),
+            "fabric_supplier": (g(getattr(self, "col_fabric_supplier", None)) or None),
+            "factory_name":    (g(getattr(self, "col_factory", None)) or None),
+            "planned_qty":     (_int_or_none(excel_row.get(getattr(self, "col_planned_qty", None))) if getattr(self, "col_planned_qty", None) else None),
+            "onhand_qty":      (_int_or_none(excel_row.get(getattr(self, "col_onhand", None)))      if getattr(self, "col_onhand", None)      else None),
+        }
 
-            pid = self.db.product_id_by_code(code)
+    def get_or_create_sprint(self, name: str) -> int | None:
+        name = (name or "").strip()
+        if not name: return None
+        r = self._first("SELECT id FROM dbo.sprints WHERE name=?", [name])
+        if r: return int(r["id"])
+        return self._insert_and_get_id(
+            "INSERT INTO dbo.sprints(name) OUTPUT inserted.id AS id VALUES(?)", [name]
+        )
 
-            # ảnh chính
-            if col_img and pid:
-                ipath = row.get(col_img)
-                if isinstance(ipath, str):
-                    ipath = ipath.strip()
-                    if ipath and not os.path.isabs(ipath):
-                        ipath = os.path.normpath(os.path.join(base_dir, ipath))
-                    if os.path.exists(ipath):
-                        try:
-                            self.db.add_product_image(int(pid), ipath, 1)
-                            with_image += 1
-                        except Exception:
-                            pass
+    def _apply_updates(self, pid: int, code: str, old: dict, new: dict, *, force: bool=False) -> bool:
+        changed = False
 
-            # vải chính -> cập nhật BOM active 1 dòng main_fabric, qty=1
-            if col_fabric:
-                v = row.get(col_fabric)
-                key = norm(v) if isinstance(v, str) else ""
-                if key in mats:
-                    m = mats[key]
-                    lines = [{
-                        "material_code": m["material_code"],
-                        "per_unit_qty": 1,
-                        "wastage_pct": None,
-                        "is_main_fabric": 1
-                    }]
+        coll_name = (new.get("collection_name") or "").strip()
+        if coll_name and (force or coll_name != (old.get("collection_name") or "")):
+            cid = get_or_create_collection(self, coll_name)
+            if cid:
+                if self._col_exists("dbo.products", "collection_id"):
                     try:
-                        self.db.bom_upsert(code, 1, None, lines)
-                        with_fabric += 1
+                        self.db.execute("UPDATE dbo.products SET collection_id=? WHERE id=?", [int(cid), int(pid)])
+                        changed = True
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        self.db.assign_products_to_collection(int(cid), [pid])
+                        changed = True
                     except Exception:
                         pass
 
-        self.search()
-        QMessageBox.information(self, "Xong",
-            f"Đã import {imported} sản phẩm\n"
-            f"Ảnh chính: {with_image}\n"
-            f"Vải chính: {with_fabric}")
+        spr = (new.get("sprint_name") or "").strip()
+        if spr and (force or spr != (old.get("sprint_name") or "")):
+            sid = self.get_or_create_sprint(spr)
+            if sid and self._col_exists("dbo.products", "sprint_id"):
+                try:
+                    self.db.execute("UPDATE dbo.products SET sprint_id=? WHERE id=?", [int(sid), int(pid)])
+                    changed = True
+                except Exception:
+                    pass
+
+        mf = (new.get("main_fabric") or "").strip()
+        sup = (new.get("fabric_supplier") or "").strip() or None
+        if mf and (force or mf != (old.get("main_fabric_code") or old.get("main_fabric") or "")):
+            mcode = get_or_create_material(self, mf, sup)
+            if mcode:
+                try:
+                    self.db.bom_upsert(code, 1, None, [{
+                        "material_code": mcode, "per_unit_qty": None,
+                        "wastage_pct": None, "is_main_fabric": 1
+                    }])
+                except Exception:
+                    pass
+                try:
+                    self.db.set_main_fabric(code, mcode)
+                    changed = True
+                except Exception:
+                    pass
+
+        pq = new.get("planned_qty")
+        if pq is not None and (force or pq != old.get("planned_qty")) and self._col_exists("dbo.products", "planned_qty"):
+            try:
+                self.db.execute("UPDATE dbo.products SET planned_qty=? WHERE id=?", [int(pq), int(pid)])
+                changed = True
+            except Exception:
+                pass
+
+        fac = (new.get("factory_name") or "").strip()
+        if fac and (force or fac != (old.get("factory_name") or "")):
+            fid = get_or_create_factory(self, fac)
+            if fid and self._col_exists("dbo.products", "factory_id"):
+                try:
+                    self.db.execute("UPDATE dbo.products SET factory_id=? WHERE id=?", [int(fid), int(pid)])
+                    changed = True
+                except Exception:
+                    pass
+
+        nm  = (new.get("product_name") or "").strip()
+        sku = (new.get("sku") or "").strip()
+        st  = (new.get("status") or "").strip()
+        if nm and (force or nm != (old.get("product_name") or "")):
+            try:
+                self.db.update_product_field(pid, "product_name", nm)
+                changed = True
+            except Exception:
+                pass
+        if sku and (force or sku != (old.get("sku") or "")):
+            try:
+                self.db.update_product_field(pid, "sku", sku)
+                changed = True
+            except Exception:
+                pass
+        if st and (force or st != (old.get("status") or "")):
+            try:
+                self.db.update_product_field(pid, "status", st)
+                changed = True
+            except Exception:
+                pass
+
+        return changed
+
+    def import_excel_products(self, path: str | None = None):
+        import pandas as pd
+        from PySide6.QtWidgets import QFileDialog
+
+        self.db.connect()
+
+        # 1) chọn file
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Chọn file Excel", "", "Excel (*.xlsx *.xls)")
+            if not path: return
+
+        # 2) đọc đúng sheet export: "SanPham"
+        df = pd.read_excel(path, sheet_name="SanPham")
+        df.columns = [str(c).strip() for c in df.columns]
+
+        # 3) đổi tên cột VN -> staging
+        rename = {
+            "Mã": "product_code",
+            "Tên": "product_name",
+            "SKU": "sku",
+            "Trạng thái": "status",
+            "Bộ sưu tập": "collection_name",
+            "Sprint": "sprint_name",
+            "Vải chính": "material_name",
+            "Nhà CC vải": "supplier_name",
+            # bỏ qua: Ảnh, Tiến độ, Kế hoạch SX, Xưởng, Tồn kho, Tạo lúc, Cập nhật
+        }
+        df = df.rename(columns={k: v for k, v in rename.items() if k in df.columns})
+
+        # 4) chọn cột cần nạp
+        keep = ["product_code","product_name","sku","status","collection_name",
+                "sprint_name","material_name","supplier_name","material_type","unit","material_code"]
+        for c in keep:
+            if c not in df.columns: df[c] = None
+        df = df[keep].copy()
+
+        # 5) chuẩn hóa mã & status (map VN -> mã hệ thống; sai -> None để không vi phạm CHECK)
+        df["product_code"] = df["product_code"].map(lambda x: None if pd.isna(x) else str(x).strip())
+        vn2code = {
+            "Ý tưởng": "IDEA",
+            "Đang lên rập": "DESIGN",
+            "Đang may mẫu": "SAMPLE",
+            "May mẫu đối": "SAMPLE",
+            "Được duyệt": "APPROVED",
+            "Chờ sản xuất": "READY",
+            "Đang sản xuất": "PRODUCTION",
+            "Đang kinh doanh": "ON_SALE",
+        }
+        allowed = self.db.get_allowed_product_statuses()
+        def _norm_status(v):
+            if v is None or (isinstance(v, float) and pd.isna(v)): return None
+            s = str(v).strip()
+            cand = vn2code.get(s, s.upper())
+            return cand if cand in allowed else None
+        df["status"] = df["status"].map(_norm_status)
+
+        # 6) chạy import qua staging + SP
+        self.db.ensure_import_prereqs()
+        self.db.truncate_staging()
+        self.db.stage_products_df(df)
+
+        n_upd = self.db.merge_update_products()
+        n_ins = self.db.insert_new_products_via_sp()
+        n_col = self.db.update_product_collection_from_staging()
+        n_spr = self.db.update_product_sprint_from_staging()
+        n_main = self.db.apply_main_fabric_from_staging()
+
+        BUS.data_changed.emit("products", "import", [], {
+            "source": "excel",
+            "rows": int(len(df)),
+            "updated": int(n_upd),
+            "inserted": int(n_ins),
+            "collections_set": int(n_col),
+            "sprints_set": int(n_spr),
+            "main_fabric_set": int(n_main)
+        })
 
     def _add_product(self):
         dlg = ProductDialog(self.db)  # <-- KHÔNG truyền parent
@@ -1397,63 +1964,144 @@ class ProductsManagementWidget(QWidget):
         try:
             import pandas as pd
         except ImportError:
-            QMessageBox.warning(self, "", "Cần pandas"); return
+            QMessageBox.warning(self, "", "Cần cài pandas: pip install pandas"); return
+
         path, _ = QFileDialog.getOpenFileName(self, "Chọn Excel", "", "Excel (*.xlsx *.xls)")
         if not path: return
 
-        df = pd.read_excel(path)
+        df = pd.read_excel(path)  # đọc Excel thành DataFrame
 
+        # Chuẩn hoá tên cột để map linh hoạt
+        import unicodedata, os, math
         def norm(s: str) -> str:
             s = (s or "").strip().lower()
             s = unicodedata.normalize("NFD", s)
             s = "".join(ch for ch in s if not unicodedata.combining(ch))
             return " ".join(s.split())
 
-        want = ["ten ma na", "ten"]
-        cmap = {norm(c): c for c in df.columns}
-        if not all(k in cmap for k in want):
-            QMessageBox.warning(self, "", "Thiếu cột bắt buộc: 'TÊN MÃ NA', 'Tên'"); return
+        # Helper: ép ô Excel về chuỗi an toàn
+        import pandas as pd
+        def _cell_str(v) -> str:
+            try:
+                if pd.isna(v):
+                    return ""
+            except Exception:
+                pass
+            if v is None:
+                return ""
+            if isinstance(v, float):
+                try:
+                    if math.isnan(v):
+                        return ""
+                except Exception:
+                    pass
+                return str(int(v)) if v.is_integer() else str(v)
+            return str(v).strip()
 
+        cmap = {norm(c): c for c in df.columns}
+        # Chấp nhận nhiều biến thể cho 2 cột bắt buộc
+        col_code = next((cmap[k] for k in ("ma", "mã", "ma san pham", "ten ma na", "product code") if k in cmap), None)
+        col_name = next((cmap[k] for k in ("ten", "tên", "product name", "ten san pham") if k in cmap), None)
+        if not col_code or not col_name:
+            QMessageBox.warning(self, "Thiếu cột", "Cần cột 'Mã' và 'Tên' trong file."); return
+
+        # Tập mã đã có trong DB (UPPER)
+        exist_rows = self.db.query("SELECT product_code FROM dbo.products", [])
+        exist = {str(r["product_code"]).strip().upper() for r in exist_rows}
+
+        # Đếm trùng ngay trong file (UPPER)
+        from collections import Counter
+        file_codes = []
+        for _, r in df.iterrows():
+            raw = r.get(col_code)
+            code = "" if raw is None else str(raw).strip()
+            file_codes.append(code.upper())
+        dup_counter = Counter([c for c in file_codes if c])
+
+        imported_ok = 0
+        errors: list[tuple[int, str, str]] = []  # (row_no_Excel, code, reason)
+        seen_in_run: set[str] = set()            # tránh upsert nhiều lần cùng một mã trong file
+
+        # CÁC CỘT TUỲ CHỌN KHÁC (nếu có)
+        col_img     = next((cmap[k] for k in ("hinh anh", "anh", "image") if k in cmap), None)
+        col_matname = next((cmap[k] for k in ("ten vai", "vai chinh") if k in cmap), None)
+        col_dmx1    = next((cmap[k] for k in ("dinh muc x1", "dinh muc", "dm x1") if k in cmap), None)
+        col_status  = cmap.get("trang thai") or cmap.get("status")
+        col_coll    = cmap.get("bo suu tap") or cmap.get("collection")
+
+        # Helper: tìm collection id từ ô bất kỳ ("Tên (CODE)" hoặc mã/ tên)
+        def get_coll_id(v):
+            s = _cell_str(v)
+            if not s:
+                return None
+            import re
+            m = re.search(r"\(([^()]+)\)\s*$", s)
+            code_or_name = m.group(1).strip() if m else s
+            up = _cell_str(code_or_name).upper()
+            code_norm = "".join(ch for ch in up if ch.isalnum() or ch == "_")
+            row = self.db.query(
+                "SELECT TOP 1 id FROM dbo.collections WHERE code=?",
+                [code_norm]
+            ) or self.db.query(
+                "SELECT TOP 1 id FROM dbo.collections WHERE name=?",
+                [s]
+            )
+            return int(row[0]["id"]) if row else None
+
+        # Cache vật tư theo tên để link vải chính (tuỳ chọn)
         mats = self.db.list_materials()
         mats_by_name = {norm(m["material_name"]): m for m in mats}
 
-        col_img = cmap.get("hinh anh")
-        col_matname = cmap.get("ten vai")
-        col_dmx1 = cmap.get("dinh muc x1")
+        for i, r in df.iterrows():
+            excel_row_no = i + 2  # +2 vì header là dòng 1
+            raw_code = r.get(col_code)
+            raw_name = r.get(col_name)
+            code = _cell_str(raw_code).upper()
+            name = _cell_str(raw_name)
 
-        for _, r in df.iterrows():
-            code = str(r[cmap["ten ma na"]]).strip() if not pd.isna(r.get(cmap["ten ma na"])) else ""
-            name = str(r[cmap["ten"]]).strip() if not pd.isna(r.get(cmap["ten"])) else ""
             if not code:
-                continue
+                errors.append((excel_row_no, "", "Thiếu mã sản phẩm")); continue
+            if code in exist:
+                errors.append((excel_row_no, code, "Trùng với mã đã có trong hệ thống")); continue
+            if dup_counter.get(code, 0) > 1:
+                # trùng lặp ngay trong file
+                if code in seen_in_run:
+                    errors.append((excel_row_no, code, "Bị trùng nhiều dòng trong file")); continue
+            if not name:
+                errors.append((excel_row_no, code, "Thiếu tên sản phẩm")); continue
 
             try:
-                self.db.upsert_product(code, name, None, None)
-            except Exception as e:
-                QMessageBox.critical(self, "Lỗi", f"Upsert '{code}' thất bại: {e}")
-                continue
+                # Xử lý trạng thái an toàn NaN -> chuỗi
+                status_raw = _cell_str(r.get(col_status)) if col_status else ""
+                status_code = "IDEATION" if not status_raw else normalize_status(status_raw)[0]
 
-            pid = self.db.product_id_by_code(code)
+                # Collection (tuỳ chọn)
+                coll_id = get_coll_id(r.get(col_coll)) if col_coll else None
 
-            if col_img:
-                ipath = r.get(col_img)
-                ipath = str(ipath).strip() if isinstance(ipath, str) else ""
-                if ipath and os.path.exists(ipath) and pid:
+                # Thêm sản phẩm với trạng thái và collection đã xử lý
+                self.db.upsert_product(code, name, None, status_code, coll_id, None, None)
+                pid = self.db.product_id_by_code(code)
+
+                # Ảnh (tuỳ chọn): nếu cột ảnh có path hợp lệ
+                if col_img:
+                    ipath = r.get(col_img)
+                    ipath = str(ipath).strip() if isinstance(ipath, str) else ""
+                    if ipath and os.path.exists(ipath) and pid:
+                        try:
+                            self.db.add_product_image(int(pid), ipath, 1)
+                        except Exception:
+                            pass
+
+                # Vải chính (tuỳ chọn)
+                if col_matname and col_dmx1:
+                    mat_name = r.get(col_matname)
+                    per_unit = r.get(col_dmx1)
+                    key = norm(str(mat_name)) if isinstance(mat_name, str) else ""
                     try:
-                        self.db.add_product_image(int(pid), ipath, 1)
-                    except Exception:
-                        pass
-
-            if col_matname and col_dmx1:
-                mat_name = r.get(col_matname)
-                per_unit = r.get(col_dmx1)
-                if isinstance(mat_name, str) and str(mat_name).strip():
-                    key = norm(str(mat_name))
-                    m = mats_by_name.get(key)
-                    try:
-                        per_unit = float(per_unit) if per_unit is not None and str(per_unit) != "nan" else None
+                        per_unit = float(per_unit) if per_unit not in (None, "", "nan") else None
                     except Exception:
                         per_unit = None
+                    m = mats_by_name.get(key)
                     if m and per_unit:
                         lines = [{
                             "material_code": m["material_code"],
@@ -1466,7 +2114,15 @@ class ProductsManagementWidget(QWidget):
                         except Exception:
                             pass
 
+                imported_ok += 1
+                seen_in_run.add(code)
+                exist.add(code)  # tránh dòng sau trùng lại
+            except Exception as e:
+                errors.append((excel_row_no, code, f"Lỗi ghi DB: {e}"))
+
+        # Cập nhật UI và báo cáo
         self.search()
+        ProductImportErrorsDialog(imported_ok, errors, self).exec()
 
     def reflow(self):
         # Table
