@@ -439,5 +439,34 @@ class BOMWidget(QWidget):
             self.sum.setRowHeight(r, row_h)
 
     def reload(self):
-        code = self.cb.currentData()
-        if code: self._load_bom(code)
+        # nhớ sản phẩm đang chọn
+        cur_code = self.cb.currentData()
+
+        # lấy danh sách sản phẩm mới nhất
+        rows = self.db.query(
+            "SELECT product_code, product_name FROM dbo.products ORDER BY product_code", []
+        )
+        new_codes = [r["product_code"] for r in rows]
+
+        # nạp lại combobox sản phẩm
+        self.cb.blockSignals(True)
+        self.cb.clear()
+        for r in rows:
+            self.cb.addItem(f"{r['product_code']} - {r['product_name']}", r["product_code"])
+        self.cb.blockSignals(False)
+
+        # khôi phục lựa chọn nếu còn, nếu không thì chọn dòng đầu
+        target = cur_code if cur_code in new_codes else (new_codes[0] if new_codes else None)
+        if target:
+            idx = self.cb.findData(target)
+            if idx != -1:
+                self.cb.setCurrentIndex(idx)
+                self._load_bom(target)
+        else:
+            # không có sản phẩm -> xoá bảng
+            self.tbl.setRowCount(0)
+            self.sum.setRowCount(0)
+
+        # vật tư có thể thay đổi sau import
+        self._load_material_cache()
+        self.apply_density()
