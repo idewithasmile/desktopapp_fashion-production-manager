@@ -1295,6 +1295,10 @@ class ProductsManagementWidget(QWidget):
         )
 
     def _clear_filters(self):
+        # dừng debounce đang chờ để tránh chạy search với trạng thái cũ
+        if getattr(self, "_filter_timer", None):
+            self._filter_timer.stop()
+
         # text
         if getattr(self, "txt_kw", None): self.txt_kw.clear()
         # combo
@@ -1304,14 +1308,16 @@ class ProductsManagementWidget(QWidget):
         # date -> rỗng (không lọc)
         for de in (getattr(self, "dt_from", None), getattr(self, "dt_to", None)):
             if de: de.setDate(NULL_DATE)
-        # tiến độ -> 0..100 và cập nhật text hiển thị, dùng đúng sp_min/sp_max
-        for sb, val in ((getattr(self, "sp_min", None), PROG_MIN_DEFAULT), (getattr(self, "sp_max", None), PROG_MAX_DEFAULT)):
+        # tiến độ -> 0..100 (đồng bộ cả value lẫn text)
+        for sb, val in ((getattr(self, "sp_min", None), 0), (getattr(self, "sp_max", None), 100)):
             if sb:
                 sb.blockSignals(True)
                 sb.setValue(val)
                 if sb.lineEdit(): sb.lineEdit().setText(str(val))
                 sb.blockSignals(False)
-        self.search()
+
+        # 👇 quan trọng: full reload, bỏ mọi filter còn sót
+        self.search(ignore_filters=True)
         self._update_clear_button()
 
     def _install_select_all_progress(self):
@@ -1458,14 +1464,19 @@ class ProductsManagementWidget(QWidget):
                     prog_min=pmin, prog_max=pmax,
                     created_from=f, created_to=t)
 
-    def search(self):
-        flt = self.filters()
-        rows = self.db.product_full_table(**flt)   # <— dùng truy vấn đầy đủ
+    def search(self, ignore_filters: bool = False):
+        # nếu bấm "Xóa lọc" hoặc hiện không có filter nào đang bật → bỏ lọc
+        if ignore_filters or not self._filters_active():
+            flt = {}
+        else:
+            flt = self.filters()
+
+        rows = self.db.product_full_table(**flt)
         self._fill_table(rows)
         self._fill_grid(rows)
         if hasattr(self, "_refresh_clear_style"):
             self._refresh_clear_style()
-        self._update_clear_button()  # cập nhật trạng thái nút sau search
+        self._update_clear_button()
 
     def reset_filters(self):
         self.txt_kw.clear(); self.cmb_status.setCurrentIndex(0)
@@ -1871,21 +1882,27 @@ class ProductsManagementWidget(QWidget):
 
     def import_excel_products(self, path: str | None = None):
         import pandas as pd
-        from PySide6.QtWidgets import QFileDialog
-
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
         self.db.connect()
 
-        # 1) chọn file
         if not path:
             path, _ = QFileDialog.getOpenFileName(self, "Chọn file Excel", "", "Excel (*.xlsx *.xls)")
-            if not path: return
+            if not path:
+                return
 
-        # 2) đọc đúng sheet export: "SanPham"
-        df = pd.read_excel(path, sheet_name="SanPham")
-        df.columns = [str(c).strip() for c in df.columns]
+        try:
+            df = pd.read_excel(path, sheet_name="SanPham", dtype=str)
+            df.columns = [str(c).strip() for c in df.columns]
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", f"Không đọc được file Excel: {e}")
+            return
 
-        # 3) đổi tên cột VN -> staging
-        rename = {
+        # làm sạch tất cả cột trước
+        for c in df.columns:
+            df[c] = df[c].apply(self._clean_str)
+
+        # chỉ map các cột có trong staging (KHÔNG có 'Tiến độ')
+        col_map = {
             "Mã": "product_code",
             "Tên": "product_name",
             "SKU": "sku",
@@ -1894,57 +1911,101 @@ class ProductsManagementWidget(QWidget):
             "Sprint": "sprint_name",
             "Vải chính": "material_name",
             "Nhà CC vải": "supplier_name",
-            # bỏ qua: Ảnh, Tiến độ, Kế hoạch SX, Xưởng, Tồn kho, Tạo lúc, Cập nhật
         }
-        df = df.rename(columns={k: v for k, v in rename.items() if k in df.columns})
+        df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
 
-        # 4) chọn cột cần nạp
-        keep = ["product_code","product_name","sku","status","collection_name",
-                "sprint_name","material_name","supplier_name","material_type","unit","material_code"]
-        for c in keep:
-            if c not in df.columns: df[c] = None
-        df = df[keep].copy()
+        # giữ dữ liệu bổ sung để update sau staging (không đưa vào staging)
+        extra = {}
+        for i, r in df.iterrows():
+            code = self._clean_str(r.get("product_code") or r.get("Mã"))
+            if not code: continue
+            extra[code.upper()] = {
+                "planned_qty": self._clean_num(r.get("Kế hoạch SX") or df.iloc[i].get("Kế hoạch SX")),
+                "factory_name": self._clean_str(r.get("Xưởng")        or df.iloc[i].get("Xưởng")),
+                # "Tiến độ" bỏ hoàn toàn: lấy từ view khi hiển thị
+            }
 
-        # 5) chuẩn hóa mã & status (map VN -> mã hệ thống; sai -> None để không vi phạm CHECK)
-        df["product_code"] = df["product_code"].map(lambda x: None if pd.isna(x) else str(x).strip())
-        vn2code = {
-            "Ý tưởng": "IDEA",
-            "Đang lên rập": "DESIGN",
-            "Đang may mẫu": "SAMPLE",
-            "May mẫu đối": "SAMPLE",
-            "Được duyệt": "APPROVED",
-            "Chờ sản xuất": "READY",
-            "Đang sản xuất": "PRODUCTION",
-            "Đang kinh doanh": "ON_SALE",
-        }
+        # chuẩn hoá mã và trạng thái
+        if "product_code" in df.columns:
+            df["product_code"] = df["product_code"].apply(lambda x: x.upper() if x else None)
         allowed = self.db.get_allowed_product_statuses()
-        def _norm_status(v):
-            if v is None or (isinstance(v, float) and pd.isna(v)): return None
-            s = str(v).strip()
-            cand = vn2code.get(s, s.upper())
-            return cand if cand in allowed else None
-        df["status"] = df["status"].map(_norm_status)
+        if "status" in df.columns:
+            df["status"] = df["status"].apply(lambda v: (str(v).strip().upper().replace(" ","_") if v else None))
+            df["status"] = df["status"].apply(lambda v: v if v in allowed else None)
 
-        # 6) chạy import qua staging + SP
-        self.db.ensure_import_prereqs()
-        self.db.truncate_staging()
-        self.db.stage_products_df(df)
+        # đảm bảo đủ cột staging
+        for col in ["material_code","material_type","unit"]:
+            if col not in df.columns: df[col] = None
+        keep = ["product_code","product_name","sku","status",
+                "collection_name","sprint_name",
+                "material_code","material_name","material_type","unit","supplier_name"]
+        df_stg = df[[c for c in keep if c in df.columns]].copy()
 
-        n_upd = self.db.merge_update_products()
-        n_ins = self.db.insert_new_products_via_sp()
-        n_col = self.db.update_product_collection_from_staging()
-        n_spr = self.db.update_product_sprint_from_staging()
-        n_main = self.db.apply_main_fabric_from_staging()
+        # nạp staging và merge
+        try:
+            self.db.ensure_import_prereqs()
+            self.db.truncate_staging()
+            self.db.stage_products_df(df_stg)
 
-        BUS.data_changed.emit("products", "import", [], {
-            "source": "excel",
-            "rows": int(len(df)),
-            "updated": int(n_upd),
-            "inserted": int(n_ins),
-            "collections_set": int(n_col),
-            "sprints_set": int(n_spr),
-            "main_fabric_set": int(n_main)
+            n_upd = self.db.merge_update_products()
+            n_ins = self.db.insert_new_products_via_sp()
+            n_col = self.db.update_product_collection_from_staging()
+            n_spr = self.db.update_product_sprint_from_staging()
+            n_main = self.db.apply_main_fabric_from_staging()  # đã fix per_unit_qty=1.0
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi staging", f"Import staging thất bại:\n{e}")
+            return
+
+        # cập nhật bổ sung sau staging
+        updated_extra, warns = 0, []
+        for code, ex in extra.items():
+            pid = self.db.product_id_by_code(code)
+            if not pid: continue
+            if ex.get("planned_qty") is not None and self._col_exists("dbo.products","planned_qty"):
+                try:
+                    self.db.execute("UPDATE dbo.products SET planned_qty=? WHERE id=?",
+                                    [float(ex["planned_qty"]), int(pid)])
+                    updated_extra += 1
+                except Exception as e:
+                    warns.append((code, f"Kế hoạch SX: {e}"))
+            if ex.get("factory_name") and self._col_exists("dbo.products","factory_id"):
+                try:
+                    fid = self.get_or_create_factory(ex["factory_name"])
+                    if fid:
+                        self.db.execute("UPDATE dbo.products SET factory_id=? WHERE id=?",
+                                        [int(fid), int(pid)])
+                        updated_extra += 1
+                except Exception as e:
+                    warns.append((code, f"Xưởng: {e}"))
+
+        self.search(ignore_filters=True)  # <— dùng bỏ lọc để thấy đầy đủ dữ liệu
+        from common import BUS
+        BUS.data_changed.emit("products","import",[],{
+            "source":"excel","rows":int(len(df_stg)),
+            "updated":int(n_upd),"inserted":int(n_ins),
+            "collections_set":int(n_col),"sprints_set":int(n_spr),
+            "main_fabric_set":int(n_main),"extra_updated":int(updated_extra)
         })
+        msg = f"OK. Cập nhật {n_upd}, thêm {n_ins}, BSưu tập {n_col}, Sprint {n_spr}, Vải chính {n_main}, bổ sung {updated_extra}."
+        if warns: msg += f"\nCảnh báo: {len(warns)}"
+        QMessageBox.information(self, "Import", msg)
+
+    def _clean_str(self, x):
+        if x is None: return None
+        try:
+            import pandas as pd
+            if isinstance(x, float) and pd.isna(x): return None
+        except Exception:
+            pass
+        s = str(x).strip()
+        return s if s and s.lower() not in ("nan","none","null","","nat") else None
+
+    def _clean_num(self, x):
+        s = self._clean_str(x)
+        if not s: return None
+        s = s.replace(",", "").replace("%","")
+        try: return float(s)
+        except: return None
 
     def _add_product(self):
         dlg = ProductDialog(self.db)  # <-- KHÔNG truyền parent
@@ -1953,7 +2014,7 @@ class ProductsManagementWidget(QWidget):
                 code = dlg.ed_code.text().strip()
             except Exception:
                 code = None
-            self.search()  # reload ngay danh sách
+            self.search(ignore_filters=True)  # reload ngay danh sách
             if code:
                 try:
                     BUS.data_changed.emit("products", "upsert", [], {"code": code})
@@ -2209,11 +2270,14 @@ class ProductsManagementWidget(QWidget):
         if entity != "products": return
         if self._bus_reload_pending: return
         self._bus_reload_pending = True
-        QTimer.singleShot(150, self._do_bus_reload)
+        QTimer.singleShot(150, lambda: self._do_bus_reload(action))
 
-    def _do_bus_reload(self):
+    def _do_bus_reload(self, action=None):
         self._bus_reload_pending = False
-        self.search()
+        if action in ("import", "upsert", "merge"):
+            self.search(ignore_filters=True)  # <— đảm bảo UI không trống sau import
+        else:
+            self.search()
 
     def _pid_from_row(self, row: int) -> int | None:
         for c in range(self.tbl.columnCount()):
@@ -2457,7 +2521,7 @@ class ProductFormDialog(QDialog):
             self.tbl_bom.setItem(i,2,QTableWidgetItem(mf.get("fabric_supplier_name","")))
         
         # 4) Tồn kho (v_product_onhand)
-        invs = self.db.product_onhand(int(self.pid))
+        invs = self.db.product_onhand_by_product(int(self.pid))
         self.tbl_inv.setRowCount(len(invs))
         for i, iv in enumerate(invs):
             self.tbl_inv.setItem(i,0,QTableWidgetItem(str(iv.get("warehouse_id"))))

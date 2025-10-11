@@ -55,6 +55,25 @@ class DatabaseManager:
     def _first(self, sql: str, params=None):
         rows = self.query(sql, params or []); return rows[0] if rows else None
 
+    def _split_schema_obj(self, name: str) -> tuple[str, str]:
+        p = name.strip().strip("[]").split(".", 1)
+        return (p[0], p[1]) if len(p) == 2 else ("dbo", p[0])
+
+    def _obj_exists(self, name: str) -> bool:
+        sch, obj = self._split_schema_obj(name)
+        return bool(self.query(
+            "SELECT 1 FROM sys.objects WHERE name=? AND schema_id=SCHEMA_ID(?)", [obj, sch]
+        ))
+
+    def _col_exists(self, table: str, col: str) -> bool:
+        sch, obj = self._split_schema_obj(table)
+        return bool(self.query("""
+            SELECT 1
+            FROM sys.columns c
+            JOIN sys.objects o ON o.object_id=c.object_id
+            WHERE o.name=? AND o.schema_id=SCHEMA_ID(?) AND c.name=?
+        """, [obj, sch, col]))
+
     # ----- chuẩn bị import -----
     def ensure_material_defaults(self):
         self.execute("""
@@ -84,7 +103,7 @@ class DatabaseManager:
             unit            nvarchar(32)  NULL,
             supplier_name   nvarchar(255) NULL
         );
-        """)
+        """)  # không có progress/planned/factory/onhand
 
     def ensure_import_helpers(self):
         # chỉ còn 2 SP, không tạo UDF
@@ -157,24 +176,31 @@ class DatabaseManager:
     def truncate_staging(self):
         self.execute("TRUNCATE TABLE dbo.stg_products;")
 
-    def stage_products_df(self, df: pd.DataFrame):
+    def stage_products_df(self, df):
         cur = self._ensure_cursor()
         def _s(x):
-            if x is None or (isinstance(x, float) and pd.isna(x)): return None
-            v = str(x).strip(); return v if v else None
+            try:
+                import pandas as pd
+                if x is None or (isinstance(x, float) and pd.isna(x)): return None
+            except Exception:
+                if x is None: return None
+            s = str(x).strip()
+            return s if s and s.lower() not in ("nan","none","null","","nat") else None
+
         cols = ["product_code","product_name","sku","status",
-                "collection_name","sprint_name","material_code","material_name",
-                "material_type","unit","supplier_name"]
+                "collection_name","sprint_name","material_code",
+                "material_name","material_type","unit","supplier_name"]
         for c in cols:
             if c not in df.columns: df[c] = None
             df[c] = df[c].map(_s)
+
         rows = df[cols].values.tolist()
         q = ("INSERT INTO dbo.stg_products("
              "product_code,product_name,sku,status,collection_name,sprint_name,"
-             "material_code,material_name,material_type,unit,supplier_name)"
-             " VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+             "material_code,material_name,material_type,unit,supplier_name) "
+             "VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         try:
-            cur.setinputsizes([(pyodbc.SQL_WVARCHAR, 4000, 0)] * 11)  # ép NVARCHAR, tránh lỗi kiểu khi fast_executemany
+            cur.setinputsizes([(pyodbc.SQL_WVARCHAR, 4000, 0)] * 11)
             cur.fast_executemany = True
             cur.executemany(q, rows); self.cnxn.commit()
         except pyodbc.Error:
@@ -718,7 +744,7 @@ class DatabaseManager:
             WHERE p.id=?
         """, [int(pid)])
 
-    def product_onhand(self, pid: int):
+    def product_onhand_by_product(self, pid: int):
         return self.query("""
             SELECT warehouse_id, qty_on_hand 
             FROM dbo.v_product_onhand WHERE product_id=? 
@@ -949,17 +975,12 @@ class DatabaseManager:
         created_to: str | None = None,
         limit: int = 1000,
     ) -> list[dict]:
-        def _obj_exists(name: str) -> bool:
-            return bool(self.query("SELECT 1 FROM sys.objects WHERE object_id=OBJECT_ID(?)", [name]))
-        def _col_exists(tbl: str, col: str) -> bool:
-            return bool(self.query("SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?", [tbl, col]))
-
-        has_prog    = _obj_exists("dbo.v_products_with_progress")
-        has_mf      = _obj_exists("dbo.v_product_main_fabric")
-        has_wo      = _obj_exists("dbo.v_work_orders")
-        has_created = _col_exists("dbo.products", "created_at")
-        has_updated = _col_exists("dbo.products", "updated_at")
-        has_collcode = _col_exists("dbo.collections", "code")
+        has_prog    = self._obj_exists("dbo.v_products_with_progress")
+        has_mf      = self._obj_exists("dbo.v_product_main_fabric")
+        has_wo      = self._obj_exists("dbo.v_work_orders")
+        has_created = self._col_exists("dbo.products", "created_at")
+        has_updated = self._col_exists("dbo.products", "updated_at")
+        has_collcode = self._col_exists("dbo.collections", "code")
 
         sel = [
             "p.id",
@@ -970,7 +991,14 @@ class DatabaseManager:
             ("c.code AS collection_code" if has_collcode else "NULL AS collection_code"),
             "c.name AS collection_name",
             "sp.name AS sprint_name",
-            ("COALESCE(v.progress_pct,0) AS progress_pct" if has_prog else "CAST(0 AS INT) AS progress_pct"),
+        ]
+        if has_prog:
+            sel += ["COALESCE(v.progress_pct,0) AS progress",
+                    "COALESCE(v.progress_pct,0) AS progress_pct"]
+        else:
+            sel += ["CAST(0 AS INT) AS progress",
+                    "CAST(0 AS INT) AS progress_pct"]
+        sel += [
             ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
             ("mf.fabric_supplier_name" if has_mf else "NULL AS fabric_supplier_name"),
             ("wo.planned_qty" if has_wo else "NULL AS planned_qty"),
@@ -1173,3 +1201,57 @@ class DatabaseManager:
         n = int((cur.fetchone() or [0])[0])
         self.cnxn.commit()
         return n
+
+    def upsert_factories_from_staging(self) -> int:
+        # chọn tên cột hiển thị trong bảng factories
+        name_col = "name" if self._col_exists("dbo.factories","name") else \
+                   ("factory_name" if self._col_exists("dbo.factories","factory_name") else None)
+        if not name_col: return 0
+        cur = self._ensure_cursor()
+        cur.execute(f"""
+          SET NOCOUNT ON;
+          INSERT INTO dbo.factories({name_col})
+          SELECT DISTINCT s.factory_name
+          FROM dbo.stg_products s
+          WHERE s.factory_name IS NOT NULL AND NOT EXISTS(
+            SELECT 1 FROM dbo.factories f WHERE f.{name_col} COLLATE Latin1_General_CI_AI =
+                                         s.factory_name COLLATE Latin1_General_CI_AI
+          );
+          SELECT @@ROWCOUNT;
+        """)
+        n = int((cur.fetchone() or [0])[0]); self.cnxn.commit(); return n
+
+    def update_product_plan_factory_from_staging(self) -> tuple[int,int]:
+        # planned_qty
+        n_plan = 0; n_fac = 0
+        if self._col_exists("dbo.products","planned_qty"):
+            cur = self._ensure_cursor()
+            cur.execute(r"""
+              SET NOCOUNT ON;
+              UPDATE p SET p.planned_qty = s.planned_qty
+              FROM dbo.products p
+              JOIN dbo.stg_products s
+                ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
+              WHERE s.planned_qty IS NOT NULL;
+              SELECT @@ROWCOUNT;
+            """)
+            n_plan = int((cur.fetchone() or [0])[0]); self.cnxn.commit()
+        # factory_id
+        if self._col_exists("dbo.products","factory_id"):
+            name_col = "name" if self._col_exists("dbo.factories","name") else \
+                       ("factory_name" if self._col_exists("dbo.factories","factory_name") else None)
+            if name_col:
+                cur = self._ensure_cursor()
+                cur.execute(f"""
+                  SET NOCOUNT ON;
+                  UPDATE p SET p.factory_id = f.id
+                  FROM dbo.products p
+                  JOIN dbo.stg_products s
+                    ON p.product_code COLLATE Latin1_General_CI_AI = s.product_code COLLATE Latin1_General_CI_AI
+                  JOIN dbo.factories f
+                    ON f.{name_col} COLLATE Latin1_General_CI_AI = s.factory_name COLLATE Latin1_General_CI_AI
+                  WHERE s.factory_name IS NOT NULL;
+                  SELECT @@ROWCOUNT;
+                """)
+                n_fac = int((cur.fetchone() or [0])[0]); self.cnxn.commit()
+        return n_plan, n_fac
