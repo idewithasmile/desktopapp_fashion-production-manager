@@ -749,8 +749,8 @@ class ProductListWidget(QWidget):
         lay.addLayout(tools)
         self.btn_clear.clicked.connect(self.clear_filters)
         # table
-        self.tbl = QTableWidget(); self.tbl.setColumnCount(10)
-        self.tbl.setHorizontalHeaderLabels(["Ảnh","Mã","Tên","SKU","Bộ sưu tập","Vải chính","Nhà CC vải","Kế hoạch SX","Xưởng","Tiến độ"])
+        self.tbl = QTableWidget(); self.tbl.setColumnCount(13)
+        self.tbl.setHorizontalHeaderLabels(["Ảnh","Mã","Tên","SKU","Bộ sưu tập","Vải chính","Nhà CC vải","Kế hoạch SX","Xưởng","Điện thoại xưởng","Email xưởng","Địa chỉ xưởng","Tiến độ"])
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl.verticalHeader().setDefaultSectionSize(72)
@@ -816,10 +816,13 @@ class ProductListWidget(QWidget):
             self.tbl.setItem(i,6,QTableWidgetItem(r.get('fabric_supplier_name') or ''))
             self.tbl.setItem(i,7,QTableWidgetItem(str(r.get('planned_qty') or '')))
             self.tbl.setItem(i,8,QTableWidgetItem(r.get('factory_name') or ''))
+            self.tbl.setItem(i,9,QTableWidgetItem(r.get('factory_phone') or ''))
+            self.tbl.setItem(i,10,QTableWidgetItem(r.get('factory_email') or ''))
+            self.tbl.setItem(i,11,QTableWidgetItem(r.get('factory_address') or ''))
             # progress
             from PySide6.QtWidgets import QProgressBar
             pb = QProgressBar(); pb.setValue(int(r.get('progress_pct') or 0))
-            self.tbl.setCellWidget(i,9,pb)
+            self.tbl.setCellWidget(i,12,pb)
         self.tbl.resizeColumnsToContents()
         self._apply_column_modes()
         self._reentrant = False
@@ -1136,17 +1139,20 @@ class ProductsManagementWidget(QWidget):
         return row_id
 
     def get_or_create_factory(self, name: str) -> int | None:
-        name = (name or "").strip()
         if not name: return None
-        name_col = "name" if self._col_exists("dbo.factories","name") else ("factory_name" if self._col_exists("dbo.factories","factory_name") else None)
-        if not name_col: return None
-        r = self._first(f"SELECT id FROM dbo.factories WHERE {name_col}=?", [name])
-        if r: return int(r["id"])
-        row_id = self._insert_and_get_id(
-            f"INSERT INTO dbo.factories({name_col}) OUTPUT inserted.id AS id VALUES(?)",
-            [name]
+        # tìm gần đúng theo tên
+        rows = self.db.query("SELECT id, factory_name AS nm FROM dbo.factories", [])
+        fx = FuzzyIndex(rows, key_fn=lambda r: r["nm"], id_fn=lambda r: int(r["id"]))
+        m = fx.match(name, min_score=90)
+        if m: return int(m["id"])
+        # sinh code từ tên
+        base = re.sub(r"[^A-Za-z0-9_]", "_", (name or "").strip().upper()).strip("_")
+        if not base: base = "FAC"
+        code = (base[:50] + f"{abs(hash(name))%10000:04d}")[:64]
+        return self._insert_and_get_id(
+            "INSERT INTO dbo.factories(factory_code,factory_name) OUTPUT inserted.id VALUES(?,?)",
+            [code, name]
         )
-        return row_id
 
     def _ui(self):
         root = QVBoxLayout(self)
@@ -2057,6 +2063,7 @@ class ProductsManagementWidget(QWidget):
             "Sprint": "sprint_name",
             "Vải chính": "material_name",
             "Nhà CC vải": "supplier_name",
+            "Xưởng": "factory_name",
         }
         df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
 
@@ -2083,7 +2090,8 @@ class ProductsManagementWidget(QWidget):
             if col not in df.columns: df[col] = None
         keep = ["product_code","product_name","sku","status",
                 "collection_name","sprint_name",
-                "material_code","material_name","material_type","unit","supplier_name"]
+                "material_code","material_name","material_type","unit","supplier_name",
+                "factory_name"]
         df_stg = df[[c for c in keep if c in df.columns]].copy()
 
         # nạp staging và merge

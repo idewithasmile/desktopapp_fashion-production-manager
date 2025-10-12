@@ -111,6 +111,11 @@ class DatabaseManager:
             supplier_name   nvarchar(255) NULL
         );
         """)  # không có progress/planned/factory/onhand
+        
+        self.execute("""
+IF COL_LENGTH('dbo.stg_products','factory_name') IS NULL
+  ALTER TABLE dbo.stg_products ADD factory_name nvarchar(255) NULL;
+""")
 
     def ensure_import_helpers(self):
         # tạo bảng staging nếu thiếu
@@ -236,7 +241,8 @@ END
 
         cols = ["product_code","product_name","sku","status",
                 "collection_name","sprint_name","material_code",
-                "material_name","material_type","unit","supplier_name"]
+                "material_name","material_type","unit","supplier_name",
+                "factory_name"]
         for c in cols:
             if c not in df.columns: df[c] = None
             df[c] = df[c].map(_s)
@@ -244,10 +250,10 @@ END
         rows = df[cols].values.tolist()
         q = ("INSERT INTO dbo.stg_products("
              "product_code,product_name,sku,status,collection_name,sprint_name,"
-             "material_code,material_name,material_type,unit,supplier_name) "
-             "VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+             "material_code,material_name,material_type,unit,supplier_name,factory_name) "
+             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         try:
-            cur.setinputsizes([(pyodbc.SQL_WVARCHAR, 4000, 0)] * 11)
+            cur.setinputsizes([(pyodbc.SQL_WVARCHAR, 4000, 0)] * 12)
             cur.fast_executemany = True
             cur.executemany(q, rows); self.cnxn.commit()
         except pyodbc.Error:
@@ -457,10 +463,12 @@ END
                 p.collection_id, c.name AS collection_name,
                 p.sprint_id, sp.name AS sprint_name,
                 img.thumb AS thumb,
+                f.factory_name, f.phone AS factory_phone, f.email AS factory_email, f.address AS factory_address,
                 p.created_at, p.updated_at
             FROM dbo.products p
             LEFT JOIN dbo.collections c ON c.id = p.collection_id
             LEFT JOIN dbo.sprints sp     ON sp.id = p.sprint_id
+            LEFT JOIN dbo.factories f    ON f.id = p.factory_id
             LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id
             LEFT JOIN dbo.v_product_primary_image img ON img.product_id = p.id
             WHERE 1=1
@@ -1062,6 +1070,7 @@ END
         has_prog    = self._obj_exists("dbo.v_products_with_progress")
         has_mf      = self._obj_exists("dbo.v_product_main_fabric")
         has_wo      = self._obj_exists("dbo.v_work_orders")
+        has_pf      = self._col_exists("dbo.products", "factory_id")
         has_created = self._col_exists("dbo.products", "created_at")
         has_updated = self._col_exists("dbo.products", "updated_at")
         has_collcode = self._col_exists("dbo.collections", "code")
@@ -1086,7 +1095,10 @@ END
             ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
             ("mf.fabric_supplier_name" if has_mf else "NULL AS fabric_supplier_name"),
             ("wo.planned_qty" if has_wo else "NULL AS planned_qty"),
-            ("wo.factory_name" if has_wo else "NULL AS factory_name"),
+            ("COALESCE(wo.factory_name, fprod.factory_name) AS factory_name" if (has_wo and has_pf)
+             else "wo.factory_name AS factory_name" if has_wo
+             else "fprod.factory_name AS factory_name" if has_pf
+             else "NULL AS factory_name"),
             ("p.created_at" if has_created else "NULL AS created_at"),
             ("p.updated_at" if has_updated else "NULL AS updated_at"),
         ]
@@ -1097,6 +1109,8 @@ END
             "LEFT JOIN dbo.collections c ON c.id = p.collection_id",
             "LEFT JOIN dbo.sprints sp ON sp.id = p.sprint_id",
         ]
+        if has_pf:
+            sql.append("LEFT JOIN dbo.factories fprod ON fprod.id = p.factory_id")
         if has_prog:
             sql.append("LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id")
         if has_mf:
@@ -1287,19 +1301,30 @@ END
         return n
 
     def upsert_factories_from_staging(self) -> int:
-        # chọn tên cột hiển thị trong bảng factories
-        name_col = "name" if self._col_exists("dbo.factories","name") else \
-                   ("factory_name" if self._col_exists("dbo.factories","factory_name") else None)
-        if not name_col: return 0
         cur = self._ensure_cursor()
-        cur.execute(f"""
+        cur.execute(r"""
           SET NOCOUNT ON;
-          INSERT INTO dbo.factories({name_col})
-          SELECT DISTINCT s.factory_name
-          FROM dbo.stg_products s
-          WHERE s.factory_name IS NOT NULL AND NOT EXISTS(
-            SELECT 1 FROM dbo.factories f WHERE f.{name_col} COLLATE Latin1_General_CI_AI =
-                                         s.factory_name COLLATE Latin1_General_CI_AI
+          ;WITH S AS (
+            SELECT DISTINCT fname = NULLIF(LTRIM(RTRIM(factory_name)),'')
+            FROM dbo.stg_products
+            WHERE factory_name IS NOT NULL AND LTRIM(RTRIM(factory_name))<>''
+          ),
+          X AS (
+            SELECT fname,
+                   -- sinh code: viết hoa + thay khoảng trắng/ký tự hay gặp, kèm 4 số hash tránh trùng
+                   code = LEFT(
+                             UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(fname,' ','_'),'-','_'),'.',''),',',''),'/','')) 
+                             + RIGHT(CONVERT(varchar(8), ABS(CHECKSUM(fname))), 4)
+                          , 64)
+            FROM S
+          )
+          INSERT INTO dbo.factories(factory_code, factory_name)
+          SELECT x.code, x.fname
+          FROM X x
+          WHERE NOT EXISTS (
+            SELECT 1 FROM dbo.factories f
+            WHERE f.factory_name COLLATE Latin1_General_CI_AI = x.fname COLLATE Latin1_General_CI_AI
+               OR f.factory_code = x.code
           );
           SELECT @@ROWCOUNT;
         """)
@@ -1339,3 +1364,49 @@ END
                 """)
                 n_fac = int((cur.fetchone() or [0])[0]); self.cnxn.commit()
         return n_plan, n_fac
+
+    def list_factories(self):
+        return self.query("""
+            SELECT f.id, f.factory_code, f.factory_name, f.supplier_id,
+                   s.supplier_name, f.phone, f.email, f.address, f.contact
+            FROM dbo.factories f
+            LEFT JOIN dbo.suppliers s ON s.id = f.supplier_id
+            ORDER BY f.factory_code
+        """)
+
+    def factory_upsert(self, factory_id: int | None, code: str, name: str, phone: str = "", email: str = "", address: str = "", contact: str = "", supplier_id: int | None = None):
+        if factory_id:
+            self.execute("""UPDATE dbo.factories
+                            SET factory_code=?, factory_name=?,
+                                phone=?, email=?, address=?, contact=?, supplier_id=?
+                            WHERE id=?""",
+                         [code, name, phone, email, address, contact, supplier_id, factory_id])
+        else:
+            self.execute("""INSERT INTO dbo.factories(factory_code,factory_name,phone,email,address,contact,supplier_id)
+                            VALUES (?,?,?,?,?,?,?)""",
+                         [code, name, phone, email, address, contact, supplier_id])
+        notify("factories", "upsert", [], {"code": code})
+
+    def factory_delete(self, factory_id: int):
+        self.execute("DELETE FROM dbo.factories WHERE id=?", [factory_id])
+        notify("factories", "delete", [factory_id], {})
+
+    def list_factory_suppliers(self, factory_id: int):
+        return self.query("""
+          SELECT fs.supplier_id, s.supplier_code, s.supplier_name, fs.role, fs.is_primary
+          FROM dbo.factory_suppliers fs
+          JOIN dbo.suppliers s ON s.id = fs.supplier_id
+          WHERE fs.factory_id=? ORDER BY fs.is_primary DESC, s.supplier_name
+        """, [factory_id])
+
+    def link_factory_supplier(self, factory_id: int, supplier_id: int, role: str | None = None, is_primary: int = 0):
+        self.execute("""MERGE dbo.factory_suppliers AS t
+                       USING (SELECT ? fid, ? sid) AS s(factory_id,supplier_id)
+                       ON (t.factory_id=s.fid AND t.supplier_id=s.sid)
+                       WHEN MATCHED THEN UPDATE SET role=?, is_primary=?
+                       WHEN NOT MATCHED THEN INSERT(factory_id,supplier_id,role,is_primary) VALUES(s.fid,s.sid,?,?)
+                    """, [factory_id, supplier_id, role, is_primary, role, is_primary])
+
+    def unlink_factory_supplier(self, factory_id: int, supplier_id: int):
+        self.execute("DELETE FROM dbo.factory_suppliers WHERE factory_id=? AND supplier_id=?",
+                     [factory_id, supplier_id])
