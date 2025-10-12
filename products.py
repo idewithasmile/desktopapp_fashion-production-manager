@@ -1,5 +1,5 @@
 from typing import Optional, Any
-from PySide6.QtCore import Qt, QSize, QDate, QTimer, QObject, QEvent
+from PySide6.QtCore import Qt, QSize, QDate, QTimer, QObject, QEvent, QIODevice
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QFileDialog, QMessageBox,
@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QSpinBox, QFrame, QGroupBox, QToolButton, QStyle, QGridLayout, QSizePolicy, QAbstractScrollArea,
     QAbstractSpinBox, QCalendarWidget
 )
-from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader, QPalette, QFont, QColor
+from PySide6.QtGui import QAction, QPixmap, QIcon, QImageReader, QPalette, QFont, QColor, QImage
 from PySide6.QtWidgets import QHeaderView
 from PySide6.QtCore import QBuffer, QByteArray
 from db import DatabaseManager
@@ -16,7 +16,7 @@ from common import STATUSES, PREFS, BUS, STATUS_COLORS as _STATUS_COLORS_BASE, s
 from mimetypes import guess_type
 import pyodbc
 import pandas as pd
-import io, unicodedata, os, math, re
+import io, unicodedata, os, math, re, tempfile
 try:
     import xlsxwriter
 except ImportError:
@@ -89,6 +89,70 @@ class ProgItem(QTableWidgetItem):
             return int(self.data(Qt.UserRole) or 0) < int(other.data(Qt.UserRole) or 0)
         except Exception:
             return super().__lt__(other)
+
+class ImageDropArea(QLabel):
+    """Ô kéo-thả ảnh. Gọi callback on_files(list[str]) khi có file hợp lệ."""
+    ALLOWED = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+    def __init__(self, on_files, parent=None):
+        super().__init__(parent)
+        self.on_files = on_files
+        self.setAcceptDrops(True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumHeight(120)
+        self._base_style = (
+            "border:2px dashed #999; border-radius:8px; padding:12px; color:#666;"
+        )
+        self.setStyleSheet(self._base_style)
+        self.setText("Kéo & thả ảnh vào đây\nhoặc bấm để chọn")
+
+    def _highlight(self, on: bool):
+        self.setStyleSheet(self._base_style if not on else
+                           "border:2px dashed #4caf50; border-radius:8px; padding:12px; color:#2e7d32;")
+
+    def mousePressEvent(self, ev):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Chọn ảnh", "",
+                    "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if paths:
+            self.on_files(paths)
+
+    def dragEnterEvent(self, ev):
+        md = ev.mimeData()
+        ok = False
+        if md.hasUrls():
+            for u in md.urls():
+                if u.isLocalFile():
+                    if os.path.splitext(u.toLocalFile())[1].lower() in self.ALLOWED:
+                        ok = True; break
+        if not ok and md.hasImage():  # kéo từ app khác, không có URL file
+            ok = True
+        if ok:
+            ev.acceptProposedAction(); self._highlight(True)
+        else:
+            ev.ignore()
+
+    def dragLeaveEvent(self, ev):
+        self._highlight(False)
+
+    def dropEvent(self, ev):
+        self._highlight(False)
+        md = ev.mimeData()
+        paths = []
+        if md.hasUrls():
+            for u in md.urls():
+                if u.isLocalFile():
+                    p = u.toLocalFile()
+                    if os.path.splitext(p)[1].lower() in self.ALLOWED:
+                        paths.append(p)
+        elif md.hasImage():
+            # Lưu tạm ảnh dán/thả không có URL
+            img = QImage(md.imageData())
+            if not img.isNull():
+                fd, tmp = tempfile.mkstemp(suffix=".png"); os.close(fd)
+                img.save(tmp)
+                paths.append(tmp)
+        if paths:
+            self.on_files(paths)
 
 # dịch trạng thái giống Kanban
 try:
@@ -391,6 +455,53 @@ def get_or_create_factory(self, name: str) -> int | None:
     return self._insert_and_get_id(
         f"INSERT INTO dbo.factories({name_col}) OUTPUT inserted.id AS id VALUES(?)",
         [name])
+
+class ProductUpdateConfirmDialog(QDialog):
+    """Xác nhận cập nhật khi trùng mã: bảng 3 cột dọc (thuộc tính, cũ, mới)."""
+    def __init__(self, code: str, old: dict, new: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Xác nhận cập nhật: {code}")
+        self.apply = False
+        self.apply_all = False
+
+        labels = {
+            "product_name": "Tên sản phẩm",
+            "sku": "SKU",
+            "status": "Trạng thái",
+        }
+        lay = QGridLayout(self)
+        hdr = QFont(); hdr.setBold(True)
+        for j, txt in enumerate(("Thuộc tính", "Cũ", "Mới")):
+            w = QLabel(txt); w.setFont(hdr); lay.addWidget(w, 0, j)
+
+        row = 1
+        for k in ("product_name", "sku", "status"):
+            l_attr = QLabel(labels[k]); l_old = QLabel(str(old.get(k, "") or ""))
+            new_val = str(new.get(k, "") or "")
+            l_new = QLabel(new_val)
+            # tô đỏ khi khác giá trị cũ và new có dữ liệu
+            if new_val and (new_val.strip() != (old.get(k) or "").strip()):
+                l_new.setStyleSheet("color:#d32f2f; font-weight:600;")
+            lay.addWidget(l_attr, row, 0)
+            lay.addWidget(l_old,  row, 1)
+            lay.addWidget(l_new,  row, 2)
+            row += 1
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btn_all = bb.addButton("Cập nhật tất cả", QDialogButtonBox.ActionRole)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        btn_all.clicked.connect(self._ok_all)
+        lay.addWidget(bb, row, 0, 1, 3)
+
+    def _ok(self):
+        self.apply = True
+        self.accept()
+
+    def _ok_all(self):
+        self.apply = True
+        self.apply_all = True
+        self.accept()
 
 class NewCollectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -1981,8 +2092,68 @@ class ProductsManagementWidget(QWidget):
             self.db.truncate_staging()
             self.db.stage_products_df(df_stg)
 
-            n_upd = self.db.merge_update_products()
+            # 1) Thêm mới các mã chưa tồn tại
             n_ins = self.db.insert_new_products_via_sp()
+
+            # 2) Mã trùng: hỏi xác nhận từng sản phẩm trước khi cập nhật
+            rows_dup = self.db.query("""
+SELECT
+  p.product_code,
+  p.product_name, p.sku, p.status,
+  NULLIF(LTRIM(RTRIM(s.product_name)),'') AS new_product_name,
+  NULLIF(LTRIM(RTRIM(s.sku)),'')          AS new_sku,
+  NULLIF(LTRIM(RTRIM(s.status)),'')       AS new_status
+FROM dbo.products p
+JOIN dbo.stg_products s
+  ON UPPER(p.product_code) COLLATE Latin1_General_CI_AI
+   = UPPER(s.product_code) COLLATE Latin1_General_CI_AI
+""")
+
+            allowed = self.db.get_allowed_product_statuses()
+            default_st = self.db.get_default_product_status()
+            n_upd = 0
+            apply_all = False
+
+            from common import BUS
+            for r in rows_dup:
+                code = r["product_code"]
+                old = {"product_name": r["product_name"] or "",
+                       "sku": r["sku"] or "",
+                       "status": (r["status"] or "").upper()}
+                new = {"product_name": r["new_product_name"] or "",
+                       "sku": r["new_sku"] or "",
+                       "status": (r["new_status"] or "").upper()}
+
+                # Nếu không có gì khác thì bỏ qua
+                changed = any(new[k] and new[k].strip() != (old[k] or "").strip() for k in old.keys())
+                if not changed:
+                    continue
+
+                do_update = True
+                if not apply_all:
+                    dlg = ProductUpdateConfirmDialog(code, old, new, self)
+                    if dlg.exec() != QDialog.Accepted or not dlg.apply:
+                        do_update = False
+                    apply_all = dlg.apply_all
+
+                if not do_update:
+                    continue
+
+                name = new["product_name"] or old["product_name"]
+                sku  = new["sku"] or old["sku"]
+                st   = new["status"] or old["status"]
+                st   = st if (st and st in allowed) else (default_st or old["status"])
+
+                try:
+                    self.db.exec_proc("dbo.sp_upsert_product", [code, name, sku, st])
+                    n_upd += 1
+                    try:
+                        BUS.data_changed.emit("products", "upsert", [], {"code": code})
+                    except Exception:
+                        pass
+                except Exception as e:
+                    QMessageBox.warning(self, "Cập nhật lỗi", f"{code}: {e}")
+
             n_col = self.db.update_product_collection_from_staging()
             n_spr = self.db.update_product_sprint_from_staging()
             n_main = self.db.apply_main_fabric_from_staging()  # đã fix per_unit_qty=1.0
@@ -2473,6 +2644,8 @@ class ProductFormDialog(QDialog):
             
             # Tab 3: Hình ảnh
             w2 = QWidget(); self.tab_img = w2; v2 = QVBoxLayout(w2)
+            self.drop_area = ImageDropArea(self._add_images_from_paths, self)
+            v2.addWidget(self.drop_area)
             self.lst_img = QListWidget(); self.lst_img.setViewMode(QListWidget.IconMode); self.lst_img.setIconSize(QSize(160,160))
             hb = QHBoxLayout(); self.btn_add_img=QPushButton("Thêm ảnh"); self.btn_del_img=QPushButton("Xóa"); self.btn_primary=QPushButton("Đặt ảnh chính")
             hb.addWidget(self.btn_add_img); hb.addWidget(self.btn_del_img); hb.addWidget(self.btn_primary)
@@ -2633,10 +2806,36 @@ class ProductFormDialog(QDialog):
 
     def _add_img(self):
         if not self.pid:
-            QMessageBox.warning(self,"","Lưu sản phẩm trước khi thêm ảnh"); return
-        paths, _ = QFileDialog.getOpenFileNames(self, "Chọn ảnh", "", "Images (*.png *.jpg *.jpeg *.webp)")
-        for p in paths:
-            self.db.add_product_image(int(self.pid), p, 0)
+            QMessageBox.warning(self, "", "Lưu sản phẩm trước khi thêm ảnh"); return
+        paths, _ = QFileDialog.getOpenFileNames(self, "Chọn ảnh", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not paths: return
+
+        has_img = bool(self.db._first("SELECT TOP 1 1 AS v FROM dbo.product_images WHERE product_id=?", [int(self.pid)]))
+        errs = []
+        for i, p in enumerate(paths):
+            try:
+                self.db.add_product_image(int(self.pid), p, 1 if (not has_img and i == 0) else 0)
+            except Exception as e:
+                errs.append(f"{p}: {e}")
+        if errs:
+            QMessageBox.warning(self, "Lỗi thêm ảnh", "\n".join(errs))
+        self._load()
+
+    def _add_images_from_paths(self, paths: list[str]):
+        if not getattr(self, "pid", None):
+            QMessageBox.warning(self, "", "Lưu sản phẩm trước khi thêm ảnh"); return
+        has_img = bool(self.db._first(
+            "SELECT TOP 1 1 FROM dbo.product_images WHERE product_id=?", [int(self.pid)]
+        ))
+        errs = []
+        for i, p in enumerate(paths):
+            try:
+                self.db.add_product_image(int(self.pid), p, 1 if (not has_img and i == 0) else 0)
+            except Exception as e:
+                errs.append(f"{os.path.basename(p)}: {e}")
+        if errs:
+            QMessageBox.warning(self, "Lỗi thêm ảnh", "\n".join(errs))
+        # reload UI + Kanban sẽ tự reload nếu bạn đã emit BUS trong add_product_image
         self._load()
 
     def _del_img(self):

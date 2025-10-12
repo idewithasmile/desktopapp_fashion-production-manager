@@ -747,10 +747,47 @@ END
             return []
 
     def add_product_image(self, product_id: int, path: str, is_primary: int = 0):
-        return self.execute(
-            "INSERT INTO dbo.product_images(product_id,image_url,is_primary) VALUES(?,?,?)",
-            [int(product_id), path, int(is_primary)]
-        )
+        import os, hashlib, pyodbc
+        from PySide6.QtGui import QImage
+        from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
+
+        img = QImage(path)
+        if img.isNull():
+            raise ValueError("Ảnh không hợp lệ")
+
+        # full bytes
+        ba_full = QByteArray()
+        bf = QBuffer(ba_full); bf.open(QIODevice.WriteOnly)
+        ext = os.path.splitext(path)[1].lower()
+        fmt = "PNG" if ext == ".png" else "JPEG"
+        mime = "image/png" if fmt == "PNG" else "image/jpeg"
+        img.save(bf, fmt)
+        data_full = bytes(ba_full)
+
+        # thumbnail 256px
+        timg = img.scaled(256, 256, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        ba_th = QByteArray()
+        bt = QBuffer(ba_th); bt.open(QIODevice.WriteOnly)
+        timg.save(bt, "JPEG")
+        data_th = bytes(ba_th)
+
+        sha1 = hashlib.sha1(data_full).digest()
+        w, h = img.width(), img.height()
+
+        sql = """
+        INSERT INTO dbo.product_images
+          (product_id, is_primary, mime, bytes, thumb, width, height, sha1)
+        VALUES
+          (?,?,?,?,?,?,?,?)
+        """
+        self.execute(sql, [
+            int(product_id), int(is_primary), mime,
+            pyodbc.Binary(data_full), pyodbc.Binary(data_th),
+            int(w), int(h), pyodbc.Binary(sha1)
+        ])
+
+        from common import notify
+        notify("products", "image_added", [int(product_id)], {})
 
     def delete_product_image(self, image_id: int):
         return self.execute("DELETE FROM dbo.product_images WHERE id=?", [int(image_id)])
