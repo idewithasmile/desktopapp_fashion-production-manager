@@ -1,6 +1,7 @@
 import pyodbc
 from typing import Any, Dict, Iterable, List, Optional
 import pandas as pd, json, re
+from contextlib import contextmanager
 from settings import build_connection_string
 from common import notify_product_change, notify
 
@@ -24,8 +25,24 @@ class DatabaseManager:
         self.cursor = None; self.cnxn = None
 
     def _ensure_cursor(self) -> pyodbc.Cursor:
-        if not self.cursor: self.connect()
+        if not getattr(self, "cnxn", None):
+            self.connect()
         return self.cursor
+
+    @contextmanager
+    def tx(self):
+        if not getattr(self, "cnxn", None):
+            self.connect()
+        cur = self.cnxn.cursor()
+        cur.execute("BEGIN TRAN")
+        try:
+            yield cur
+            self.cnxn.commit()
+        except Exception:
+            self.cnxn.rollback()
+            raise
+        finally:
+            cur.close()
 
     # ----- low-level -----
     def query(self, sql: str, params: Optional[list] = None) -> List[Dict[str, Any]]:
@@ -62,14 +79,47 @@ class DatabaseManager:
     def _first(self, sql: str, params=None):
         rows = self.query(sql, params or []); return rows[0] if rows else None
 
+    def _insert_and_get_id(self, sql: str, params: list) -> int:
+        cur = self._ensure_cursor()
+        cur.execute(sql, params)
+        row = cur.fetchone()
+        self.cnxn.commit()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    def _sp_params(self, proc: str):
+        """Trả về (set_param_names, set_output_names) theo sys.parameters"""
+        rows = self.query("""
+            SELECT LOWER(name) AS n, is_output AS o
+            FROM sys.parameters
+            WHERE object_id = OBJECT_ID(?)
+        """, [proc])
+        ps = set((r["n"] or "").lstrip("@") for r in rows)
+        outs = set((r["n"] or "").lstrip("@") for r in rows if r["o"])
+        return ps, outs
+
+    def _slug_from_name(self, name: str) -> str:
+        import re
+        base = re.sub(r"[^A-Za-z0-9_]+", "_", (name or "").strip().upper()).strip("_")
+        return base or "COLL"
+
+    def _unique_code_2digits(self, base: str, table: str, col: str) -> str:
+        base = (base or "").strip().upper()[:61]  # chừa chỗ "-99"
+        if not self._first(f"SELECT 1 FROM {table} WHERE {col}=?", [base]):
+            return base
+        for i in range(1, 100):
+            cand = f"{base}-{i:02d}"
+            if not self._first(f"SELECT 1 FROM {table} WHERE {col}=?", [cand]):
+                return cand
+        return f"{base}-99"
+
     def _split_schema_obj(self, name: str) -> tuple[str, str]:
         p = name.strip().strip("[]").split(".", 1)
         return (p[0], p[1]) if len(p) == 2 else ("dbo", p[0])
 
-    def _obj_exists(self, name: str) -> bool:
+    def _obj_exists(self, name: str, obj_type: str = "U") -> bool:
         sch, obj = self._split_schema_obj(name)
         return bool(self.query(
-            "SELECT 1 FROM sys.objects WHERE name=? AND schema_id=SCHEMA_ID(?)", [obj, sch]
+            "SELECT 1 FROM sys.objects WHERE name=? AND schema_id=SCHEMA_ID(?) AND type=?", [obj, sch, obj_type]
         ))
 
     def _col_exists(self, table: str, col: str) -> bool:
@@ -374,35 +424,36 @@ END
             )
         return bool(rows)
 
-    def collection_create(self, code: str, name: str) -> None:
-        code = (code or "").strip().upper()
-        name = (name or "").strip()
-        if not code or not name:
-            raise ValueError("Mã/Tên bộ sưu tập không được rỗng")
-        if self.query("SELECT 1 FROM dbo.collections WHERE code=?", [code]):
-            raise RuntimeError("Mã bộ sưu tập đã tồn tại")
+    def collection_create(self, name: str, code: str | None = None) -> int:
+        name = (name or "").strip().upper()              # giữ dấu, chỉ upper
+        code = (code.strip().upper() if code else name)  # không slug
+        code = self._unique_code_2digits(code, "dbo.collections", "code")
 
-        with self.connect() as cn:
-            cur = cn.cursor()
-            try:
-                if self._proc_exists("usp_collection_create"):
-                    cur.execute("EXEC usp_collection_create ?, ?", (code, name))
-                else:
-                    cols = {r["name"] for r in self.query(
-                        "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.collections')"
-                    )}
-                    if "active" in cols:
-                        cur.execute("INSERT INTO dbo.collections(code,name,active) VALUES (?,?,1)", (code, name))
-                    else:
-                        cur.execute("INSERT INTO dbo.collections(code,name) VALUES (?,?)", (code, name))
-                cn.commit()
-            except pyodbc.IntegrityError:
-                raise RuntimeError("Mã bộ sưu tập đã tồn tại")
+        if self._obj_exists("dbo.sp_collection_create", "P"):
+            ps, outs = self._sp_params("dbo.sp_collection_create")
+            parts, args = [], []
+            if "name" in ps: parts.append("@name=?"); args.append(name)
+            if "code" in ps: parts.append("@code=?"); args.append(code)
+            out_name = "id" if "id" in outs else ("collection_id" if "collection_id" in outs else None)
+            if out_name:
+                row = self._first(f"DECLARE @oid INT; EXEC dbo.sp_collection_create {', '.join(parts+[f'@{out_name}=@oid OUTPUT'])}; SELECT @oid AS id;", args)
+                if row and row.get("id") is not None: return int(row["id"])
+            else:
+                self.execute(f"EXEC dbo.sp_collection_create {', '.join(parts)}", args)
+                row = self._first("SELECT TOP 1 id FROM dbo.collections WHERE code=? ORDER BY id DESC", [code])
+                if row: return int(row["id"])
+        return self._insert_and_get_id("INSERT INTO dbo.collections(name,code) OUTPUT inserted.id VALUES(?,?)",
+                                       [name or code, code])
 
-        rid_row = self.query("SELECT id FROM dbo.collections WHERE code=?", [code])
-        rid = int(rid_row[0]["id"]) if rid_row else None
-        notify("collections", "create", [rid] if rid is not None else [], {"code": code})
-        return rid
+    def assign_products_to_collection(self, collection_id: int, product_ids: list[int]) -> int:
+        if not product_ids: return 0
+        CHUNK = 500
+        for i in range(0, len(product_ids), CHUNK):
+            chunk = [int(x) for x in product_ids[i:i+CHUNK]]
+            q = ",".join("?" * len(chunk))
+            self.execute(f"UPDATE dbo.products SET collection_id=? WHERE id IN ({q})",
+                         [int(collection_id)] + chunk)
+        return len(product_ids)
 
     def collection_rename(self, collection_id: int, new_name: str):
         self.execute("UPDATE dbo.collections SET name=? WHERE id=?", [new_name, collection_id])
@@ -673,16 +724,17 @@ END
             return
         import pyodbc
         mime = mime or "image/jpeg"
-        with self.connect() as cn:
-            cur = cn.cursor()
-            cur.execute("DELETE FROM dbo.product_images WHERE product_id=?", product_id)
-            cur.execute(
-                """
-                INSERT INTO dbo.product_images(product_id, is_primary, mime, bytes, thumb)
-                VALUES(?, 1, ?, ?, ?)
-                """,
-                (product_id, mime, pyodbc.Binary(image_bytes), pyodbc.Binary(thumb_bytes or image_bytes)),
-            )
+        self.connect()
+        cur = self.cursor
+        cur.execute("DELETE FROM dbo.product_images WHERE product_id=?", product_id)
+        cur.execute(
+            """
+            INSERT INTO dbo.product_images(product_id, is_primary, mime, bytes, thumb)
+            VALUES(?, 1, ?, ?, ?)
+            """,
+            (product_id, mime, pyodbc.Binary(image_bytes), pyodbc.Binary(thumb_bytes or image_bytes)),
+        )
+        self.cnxn.commit()
 
     def list_unassigned_products(self):
         return self.query(
@@ -696,47 +748,25 @@ END
             [collection_id],
         )
 
-    def assign_products_to_collection(self, collection_id: int, product_ids: List[int]):
-        if not product_ids:
-            return
-        with self.connect() as cn:
-            cur = cn.cursor()
-            base = cur.execute(
-                "SELECT COALESCE(MAX(collection_order), 0) FROM dbo.products WHERE collection_id=?",
-                (collection_id,)
-            ).fetchval() or 0
-            for i, pid in enumerate(product_ids, start=1):
-                cur.execute(
-                    "UPDATE dbo.products SET collection_id=?, collection_order=? WHERE id=?",
-                    (collection_id, base + i, pid)
-                )
-            cn.commit()
-        notify("products", "collection_assigned", product_ids, {"collection_id": collection_id})
 
     def remove_products_from_collection(self, product_ids: List[int]):
         if not product_ids:
             return
         marks = ",".join("?" * len(product_ids))
-        with self.connect() as cn:
-            cur = cn.cursor()
-            cur.execute(
-                f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({marks})",
-                product_ids
-            )
-            cn.commit()
+        self.execute(
+            f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({marks})",
+            product_ids
+        )
         notify("products", "collection_removed", product_ids, {})
 
     def reorder_collection(self, collection_id: int, ordered_product_ids: List[int]):
         if not ordered_product_ids:
             return
-        with self.connect() as cn:
-            cur = cn.cursor()
-            for idx, pid in enumerate(ordered_product_ids, start=1):
-                cur.execute(
-                    "UPDATE dbo.products SET collection_order=? WHERE id=? AND collection_id=?",
-                    (idx, pid, collection_id)
-                )
-            cn.commit()
+        for idx, pid in enumerate(ordered_product_ids, start=1):
+            self.execute(
+                "UPDATE dbo.products SET collection_order=? WHERE id=? AND collection_id=?",
+                (idx, pid, collection_id)
+            )
         notify("products", "collection_reordered", ordered_product_ids, {"collection_id": collection_id})
 
     def list_status(self):
@@ -1091,9 +1121,15 @@ END
         else:
             sel += ["CAST(0 AS INT) AS progress",
                     "CAST(0 AS INT) AS progress_pct"]
+        # Fallback expressions cho main fabric và fabric supplier
+        main_fabric_expr = ("COALESCE(mf.material_name, m2.material_name)"
+                            if has_mf else "m2.material_name")
+        fabric_supplier_expr = ("COALESCE(mf.fabric_supplier_name, s2.supplier_name)"
+                                if has_mf else "s2.supplier_name")
+
         sel += [
-            ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
-            ("mf.fabric_supplier_name" if has_mf else "NULL AS fabric_supplier_name"),
+            f"{main_fabric_expr} AS main_fabric",
+            f"{fabric_supplier_expr} AS fabric_supplier_name",
             ("wo.planned_qty" if has_wo else "NULL AS planned_qty"),
             ("COALESCE(wo.factory_name, fprod.factory_name) AS factory_name" if (has_wo and has_pf)
              else "wo.factory_name AS factory_name" if has_wo
@@ -1113,6 +1149,14 @@ END
             sql.append("LEFT JOIN dbo.factories fprod ON fprod.id = p.factory_id")
         if has_prog:
             sql.append("LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id")
+        # Fallback từ BOM -> NVL -> NCC (luôn có)
+        sql += [
+            "LEFT JOIN dbo.product_boms b2 ON b2.product_id=p.id AND b2.is_active=1",
+            "LEFT JOIN dbo.product_bom_lines bl2 ON bl2.bom_id=b2.id AND bl2.is_main_fabric=1",
+            "LEFT JOIN dbo.materials m2 ON m2.id=bl2.material_id",
+            "LEFT JOIN dbo.suppliers s2 ON s2.id=m2.default_supplier_id",
+        ]
+        # View (nếu tồn tại) vẫn JOIN bình thường
         if has_mf:
             sql.append("LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id")
         if has_wo:
@@ -1303,30 +1347,41 @@ END
     def upsert_factories_from_staging(self) -> int:
         cur = self._ensure_cursor()
         cur.execute(r"""
-          SET NOCOUNT ON;
-          ;WITH S AS (
-            SELECT DISTINCT fname = NULLIF(LTRIM(RTRIM(factory_name)),'')
-            FROM dbo.stg_products
-            WHERE factory_name IS NOT NULL AND LTRIM(RTRIM(factory_name))<>''
-          ),
-          X AS (
-            SELECT fname,
-                   -- sinh code: viết hoa + thay khoảng trắng/ký tự hay gặp, kèm 4 số hash tránh trùng
-                   code = LEFT(
-                             UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(fname,' ','_'),'-','_'),'.',''),',',''),'/','')) 
-                             + RIGHT(CONVERT(varchar(8), ABS(CHECKSUM(fname))), 4)
-                          , 64)
-            FROM S
-          )
-          INSERT INTO dbo.factories(factory_code, factory_name)
-          SELECT x.code, x.fname
+        SET NOCOUNT ON;
+        ;WITH S AS (
+          SELECT DISTINCT fname = NULLIF(LTRIM(RTRIM(factory_name)),'')
+          FROM dbo.stg_products
+          WHERE factory_name IS NOT NULL AND LTRIM(RTRIM(factory_name))<>''
+        ),
+        X AS (
+          SELECT fname,
+                 base = LEFT(
+                   UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(fname,' ','_'),'-','_'),'.',''),',',''),'/',''))
+                 ,61)
+          FROM S
+        ),
+        N AS (SELECT 0 AS n UNION ALL SELECT n+1 FROM N WHERE n < 99),
+        C AS (
+          SELECT x.fname,
+                 cand = CASE WHEN n=0 THEN x.base
+                             ELSE x.base + '-' + RIGHT('00'+CONVERT(varchar(2),n),2) END,
+                 ord = n
           FROM X x
-          WHERE NOT EXISTS (
-            SELECT 1 FROM dbo.factories f
-            WHERE f.factory_name COLLATE Latin1_General_CI_AI = x.fname COLLATE Latin1_General_CI_AI
-               OR f.factory_code = x.code
-          );
-          SELECT @@ROWCOUNT;
+          CROSS JOIN N
+        ),
+        PICK AS (
+          SELECT c.fname, c.cand,
+                 ROW_NUMBER() OVER (PARTITION BY c.fname ORDER BY c.ord) rn
+          FROM C c
+          LEFT JOIN dbo.factories f ON f.factory_code = c.cand
+          WHERE f.id IS NULL
+        )
+        INSERT INTO dbo.factories(factory_code, factory_name)
+        SELECT p.cand, p.fname
+        FROM PICK p
+        WHERE p.rn = 1
+        OPTION (MAXRECURSION 100);
+        SELECT @@ROWCOUNT;
         """)
         n = int((cur.fetchone() or [0])[0]); self.cnxn.commit(); return n
 
@@ -1364,6 +1419,17 @@ END
                 """)
                 n_fac = int((cur.fetchone() or [0])[0]); self.cnxn.commit()
         return n_plan, n_fac
+
+    def get_or_create_factory(self, name: str) -> int | None:
+        if not name: return None
+        row = self._first("SELECT id FROM dbo.factories WHERE factory_name COLLATE Latin1_General_CI_AI = ? COLLATE Latin1_General_CI_AI", [name.strip()])
+        if row: return int(row["id"])
+        base = self._slug_from_name(name)[:61]
+        code = self._unique_code_2digits(base, "dbo.factories", "factory_code")
+        return self._insert_and_get_id(
+            "INSERT INTO dbo.factories(factory_code,factory_name) OUTPUT inserted.id VALUES(?,?)",
+            [code, name.strip()]
+        )
 
     def list_factories(self):
         return self.query("""

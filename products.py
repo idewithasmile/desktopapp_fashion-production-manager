@@ -651,7 +651,7 @@ class ProductDialog(QDialog):
         if not code or not name:
             QMessageBox.warning(self, "Thiếu dữ liệu", "Mã và Tên là bắt buộc."); return
         try:
-            new_id = self.db.collection_create(code, name)
+            new_id = self.db.collection_create(name, code)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}")
             return
@@ -664,7 +664,7 @@ class ProductDialog(QDialog):
         name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên:")
         if not ok2 or not name.strip(): return
         try:
-            self.db.collection_create(code.strip(), name.strip())
+            self.db.collection_create(name.strip(), code.strip())
             self.cb_collection.clear(); self.cb_collection.addItem("-- Không có --", None)
             for c in self.db.get_collections():
                 self.cb_collection.addItem(f"{c['code']} - {c['name']}", c['id'])

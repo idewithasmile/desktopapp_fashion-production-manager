@@ -121,7 +121,7 @@ class MainWindow(QMainWindow):
         name, ok2 = QInputDialog.getText(self, "Thêm bộ sưu tập", "Tên:")
         if not ok2 or not name.strip(): return
         try:
-            self.db.collection_create(code.strip(), name.strip())
+            self.db.collection_create(name.strip(), code.strip())
             self.tab_kanban._load_collections(); self.tab_kanban.reload()
             self.statusBar().showMessage("Đã thêm bộ sưu tập")
         except Exception as e:
