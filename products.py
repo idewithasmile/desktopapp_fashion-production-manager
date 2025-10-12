@@ -2157,6 +2157,15 @@ JOIN dbo.stg_products s
             n_col = self.db.update_product_collection_from_staging()
             n_spr = self.db.update_product_sprint_from_staging()
             n_main = self.db.apply_main_fabric_from_staging()  # đã fix per_unit_qty=1.0
+
+            # Xưởng + kế hoạch SX từ staging
+            n_fac_new = self.db.upsert_factories_from_staging()
+            n_plan_set, n_fac_set = self.db.update_product_plan_factory_from_staging()
+
+            # Thông báo cho các menu danh mục tự reload
+            from common import BUS
+            BUS.data_changed.emit("factories",  "import", [], {"inserted": int(n_fac_new), "linked": int(n_fac_set)})
+            BUS.data_changed.emit("suppliers",  "import", [], {})  # NCC có thể thêm khi cắm vải chính
         except Exception as e:
             QMessageBox.critical(self, "Lỗi staging", f"Import staging thất bại:\n{e}")
             return
@@ -2189,9 +2198,10 @@ JOIN dbo.stg_products s
             "source":"excel","rows":int(len(df_stg)),
             "updated":int(n_upd),"inserted":int(n_ins),
             "collections_set":int(n_col),"sprints_set":int(n_spr),
-            "main_fabric_set":int(n_main),"extra_updated":int(updated_extra)
+            "main_fabric_set":int(n_main),"extra_updated":int(updated_extra),
+            "factories_set":int(n_fac_new),"plan_set":int(n_plan_set),"factory_linked":int(n_fac_set)
         })
-        msg = f"OK. Cập nhật {n_upd}, thêm {n_ins}, BSưu tập {n_col}, Sprint {n_spr}, Vải chính {n_main}, bổ sung {updated_extra}."
+        msg = f"OK. Cập nhật {n_upd}, thêm {n_ins}, BSưu tập {n_col}, Sprint {n_spr}, Vải chính {n_main}, Xưởng {n_fac_new}, bổ sung {updated_extra}."
         if warns: msg += f"\nCảnh báo: {len(warns)}"
         QMessageBox.information(self, "Import", msg)
 
@@ -2509,6 +2519,11 @@ class ProductFormDialog(QDialog):
         super().__init__(parent); self.db=db; self.pid=pid; self.ro=read_only
         self.setWindowTitle("Sản phẩm"); self.resize(900, 640)
         self._ui(); self._load()
+        
+        # Kết nối BUS để tự reload menu khi có thay đổi
+        self._bus_connected = True
+        from common import BUS
+        BUS.data_changed.connect(self._on_bus)
 
     def _ui(self):
         self.setWindowTitle("Chỉnh sửa sản phẩm")
@@ -2989,3 +3004,68 @@ class ProductFormDialog(QDialog):
             dlg.show()
         except Exception:
             pass
+
+    def closeEvent(self, e):
+        if hasattr(self, '_bus_connected') and self._bus_connected:
+            try: 
+                from common import BUS
+                BUS.data_changed.disconnect(self._on_bus)
+            except Exception: 
+                pass
+            self._bus_connected = False
+        super().closeEvent(e)
+
+    def _on_bus(self, entity, action, ids, fields):
+        """Xử lý sự kiện BUS để tự reload menu khi có thay đổi"""
+        if entity == "suppliers":
+            self._reload_suppliers_combo()
+        if entity == "factories":
+            self._reload_factories_combo()
+
+    def _reload_suppliers_combo(self):
+        """Reload combobox nhà cung cấp vải chính"""
+        if not hasattr(self, 'cb_main_supplier'):
+            return
+            
+        cur = self.cb_main_supplier.currentData()
+        self.cb_main_supplier.blockSignals(True)
+        self.cb_main_supplier.clear()
+        
+        try:
+            suppliers = self.db.list_suppliers()
+            for s in suppliers:
+                self.cb_main_supplier.addItem(f"{s['supplier_code']} — {s['supplier_name']}", s['supplier_code'])
+        except Exception:
+            pass
+            
+        # Khôi phục lựa chọn nếu còn
+        if cur is not None:
+            for i in range(self.cb_main_supplier.count()):
+                if self.cb_main_supplier.itemData(i) == cur:
+                    self.cb_main_supplier.setCurrentIndex(i)
+                    break
+        self.cb_main_supplier.blockSignals(False)
+
+    def _reload_factories_combo(self):
+        """Reload combobox xưởng sản xuất"""
+        if not hasattr(self, 'cb_factory'):
+            return
+            
+        cur = self.cb_factory.currentData()
+        self.cb_factory.blockSignals(True)
+        self.cb_factory.clear()
+        
+        try:
+            factories = self.db.query("SELECT id, COALESCE(name,factory_name) AS nm FROM dbo.factories ORDER BY nm")
+            for f in factories:
+                self.cb_factory.addItem(f["nm"], f["id"])
+        except Exception:
+            pass
+            
+        # Khôi phục lựa chọn nếu còn
+        if cur is not None:
+            for i in range(self.cb_factory.count()):
+                if self.cb_factory.itemData(i) == cur:
+                    self.cb_factory.setCurrentIndex(i)
+                    break
+        self.cb_factory.blockSignals(False)
