@@ -6,32 +6,12 @@ from PySide6.QtCore import Qt, Signal, QMimeData, QPoint, QTimer
 from PySide6.QtGui import QAction, QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
-    QAbstractItemView, QScrollArea, QMessageBox, QMenu, QInputDialog, QSizePolicy, QDialog,
-    QFormLayout, QLineEdit, QDialogButtonBox
+    QAbstractItemView, QScrollArea, QMessageBox, QMenu, QInputDialog, QSizePolicy, QDialog
 )
 
 from db import DatabaseManager
 from products import ProductDialog
 from common import BUS
-
-
-# ---------- Collection Dialog ----------
-class CollectionNewDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Bộ sưu tập mới")
-        f = QFormLayout(self)
-        self.ed_name = QLineEdit()
-        self.ed_code = QLineEdit()
-        f.addRow("Tên bộ sưu tập*", self.ed_name)
-        f.addRow("Mã (tùy chọn)", self.ed_code)
-        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        f.addWidget(bb)
-    
-    def data(self):
-        return self.ed_name.text().strip(), self.ed_code.text().strip()
 
 
 # ---------- Drag & Drop capable list ----------
@@ -503,7 +483,7 @@ class BacklogBoard(QWidget):
             return
         try:
             if hasattr(self.db, "collection_create"):
-                self.db.collection_create(name.strip(), code.strip())
+                self.db.collection_create(code.strip(), name.strip())
             else:
                 self.db.exec_proc("usp_collection_create", [code.strip(), name.strip()])
             self.reload_all()
@@ -534,39 +514,22 @@ class BacklogBoard(QWidget):
         self._update_backlog_title()
 
     def _create_collection_from_backlog(self):
-        from PySide6.QtCore import QTimer
-        from common import BUS
-        
+        from PySide6.QtWidgets import QInputDialog
         ids = [int(it.data(Qt.UserRole)) for it in self.lst_backlog.selectedItems() if it.data(Qt.UserRole)]
-        if len(ids) < 2: 
-            QMessageBox.information(self, "", "Chọn ít nhất 2 sản phẩm")
-            return
-        
-        dlg = CollectionNewDialog(self)
-        if dlg.exec() != QDialog.Accepted: 
-            return
-        name, code = dlg.data()
-        if not name: 
-            QMessageBox.warning(self, "", "Tên bộ sưu tập là bắt buộc")
-            return
-        # tự upper, vẫn giữ dấu
-        name_up = name.upper()
-        code_up = code.upper() if code else None
-
+        if len(ids) < 2: return
+        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã bộ sưu tập:")
+        if not ok or not code.strip(): return
+        name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
+        if not ok2 or not name.strip(): return
         try:
-            cid = self.db.collection_create(name=name_up, code=code_up)
-            self.db.assign_products_to_collection(cid, ids)
+            self.db.exec_proc("usp_collection_create", [code.strip(), name.strip()])
+            coll = self.db.query("SELECT TOP 1 id FROM dbo.collections WHERE code= ?", [code.strip()])
+            if not coll:
+                QMessageBox.critical(self, "Lỗi", "Không tìm thấy bộ sưu tập vừa tạo."); return
+            self.db.exec_proc("usp_assign_products_to_collection", [int(coll[0]["id"]), json.dumps(ids)])
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
-            return
-
-        BUS.data_changed.emit("collections", "create", [int(cid)], {"name": name_up, "code": code_up or ""})
-        BUS.data_changed.emit("products", "collection_set", [int(x) for x in ids], {"collection_id": int(cid)})
-        QTimer.singleShot(0, self.reload_all)
-        try: 
-            QTimer.singleShot(0, self.parent_products_reload)
-        except: 
-            pass
+        self.reload_all()
 
     # helpers
     def _clear_layout(self, lay):
