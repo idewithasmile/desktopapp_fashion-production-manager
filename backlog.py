@@ -400,6 +400,25 @@ class BacklogBoard(QWidget):
         self.reload_all()
         self._bus_connect()
 
+    def _code_from_name(self, name: str, maxlen: int = 32) -> str | None:
+        import re
+        s = (name or "").strip().upper()
+        if not s: return None
+        s = re.sub(r"\W+", "_", s, flags=re.UNICODE)
+        s = re.sub(r"_+", "_", s).strip("_")
+        return (s or "X")[:maxlen]
+
+    def _unique_collection_code(self, name: str) -> str:
+        base = self._code_from_name(name) or "X"
+        if not self.db.query("SELECT 1 FROM dbo.collections WHERE code=?", [base]):
+            return base
+        for i in range(1, 100):
+            suf = f"_{i:02d}"
+            cand = (base[:max(1, 32 - len(suf))] + suf)
+            if not self.db.query("SELECT 1 FROM dbo.collections WHERE code=?", [cand]):
+                return cand
+        raise RuntimeError("Không thể tạo mã bộ sưu tập duy nhất (đã dùng đến _99).")
+
     def _bus_connect(self):
         if getattr(self, "_bus_connected", False):
             try:
@@ -475,20 +494,15 @@ class BacklogBoard(QWidget):
         root.addLayout(body)
 
     def _new_collection(self):
-        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã bộ sưu tập:")
-        if not ok or not code.strip():
-            return
-        name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
-        if not ok2 or not name.strip():
-            return
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
+        if not ok or not name.strip(): return
         try:
-            if hasattr(self.db, "collection_create"):
-                self.db.collection_create(code.strip(), name.strip())
-            else:
-                self.db.exec_proc("usp_collection_create", [code.strip(), name.strip()])
-            self.reload_all()
+            code = self._unique_collection_code(name)
+            self.db.collection_create(code, name.strip())
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}")
+            QMessageBox.critical(self, "Lỗi", str(e)); return
+        self.reload_all()
 
     def _update_backlog_title(self):
         self.lbl_backlog.setText(f"Backlog (chưa thuộc bộ sưu tập)  ({self.lst_backlog.count()} work items)")
@@ -517,16 +531,14 @@ class BacklogBoard(QWidget):
         from PySide6.QtWidgets import QInputDialog
         ids = [int(it.data(Qt.UserRole)) for it in self.lst_backlog.selectedItems() if it.data(Qt.UserRole)]
         if len(ids) < 2: return
-        code, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Mã bộ sưu tập:")
-        if not ok or not code.strip(): return
         name, ok2 = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
         if not ok2 or not name.strip(): return
         try:
-            self.db.exec_proc("usp_collection_create", [code.strip(), name.strip()])
-            coll = self.db.query("SELECT TOP 1 id FROM dbo.collections WHERE code= ?", [code.strip()])
-            if not coll:
-                QMessageBox.critical(self, "Lỗi", "Không tìm thấy bộ sưu tập vừa tạo."); return
-            self.db.exec_proc("usp_assign_products_to_collection", [int(coll[0]["id"]), json.dumps(ids)])
+            code = self._unique_collection_code(name)
+            new_id = self.db.collection_create(code, name.strip())
+            if not new_id:
+                QMessageBox.critical(self, "Lỗi", "Không tạo được bộ sưu tập."); return
+            self.db.assign_products_to_collection(int(new_id), ids)
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e))
         self.reload_all()

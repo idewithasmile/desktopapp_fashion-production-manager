@@ -61,6 +61,16 @@ class ProgressWidget(QWidget):
 
         top = QHBoxLayout()
         top.addWidget(self.btn_table); top.addWidget(self.btn_tl); top.addStretch(1)
+        # bộ lọc ngày giống Timeline
+        self.from_date = QDateEdit(); self.from_date.setCalendarPopup(True)
+        self.to_date   = QDateEdit(); self.to_date.setCalendarPopup(True)
+        base = QDate.currentDate()
+        self.from_date.setDate(base.addDays(-7))
+        self.to_date.setDate(base.addDays(21))
+        self.from_date.dateChanged.connect(self.reload)
+        self.to_date.dateChanged.connect(self.reload)
+        top.addWidget(QLabel("Từ:")); top.addWidget(self.from_date)
+        top.addWidget(QLabel("Đến:")); top.addWidget(self.to_date)
         
         # thêm combobox lọc xưởng
         self.factory_filter = QComboBox(); self.factory_filter.currentIndexChanged.connect(self.reload)
@@ -303,7 +313,9 @@ class ProgressWidget(QWidget):
         return self.factory_filter.currentData()
     
     def _from_date(self): 
-        return None
+        d = getattr(self, "from_date", None)
+        return d.date().toString("yyyy-MM-dd") if d and d.date().isValid() else None
     
     def _to_date(self):   
-        return None
+        d = getattr(self, "to_date", None)
+        return d.date().toString("yyyy-MM-dd") if d and d.date().isValid() else None

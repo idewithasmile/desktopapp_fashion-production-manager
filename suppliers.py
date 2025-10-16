@@ -82,12 +82,14 @@ class SuppliersWidget(QWidget):
             self.reload()
 
     def _row(self, r: int) -> dict:
+        id_item = self.tbl.item(r,0)
         return dict(
-            id=int(self.tbl.item(r,0).data(Qt.UserRole)),
+            id=int(id_item.data(Qt.UserRole)),
             supplier_code=self.tbl.item(r,1).text(),
             supplier_name=self.tbl.item(r,2).text(),
             phone=self.tbl.item(r,3).text(),
-            email=None, address=None
+            email=id_item.data(Qt.UserRole+1),
+            address=id_item.data(Qt.UserRole+2),
         )
 
     def reload(self):
@@ -95,6 +97,8 @@ class SuppliersWidget(QWidget):
         self.tbl.setRowCount(len(rows))
         for i, r in enumerate(rows):
             id_item = QTableWidgetItem(str(r["id"])); id_item.setData(Qt.UserRole, int(r["id"]))
+            id_item.setData(Qt.UserRole+1, r.get("email"))
+            id_item.setData(Qt.UserRole+2, r.get("address"))
             self.tbl.setItem(i, 0, id_item)
             self.tbl.setItem(i, 1, QTableWidgetItem(r.get("supplier_code","")))
             self.tbl.setItem(i, 2, QTableWidgetItem(r.get("supplier_name","")))

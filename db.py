@@ -374,7 +374,7 @@ END
             )
         return bool(rows)
 
-    def collection_create(self, code: str, name: str) -> None:
+    def collection_create(self, code: str, name: str) -> int | None:
         code = (code or "").strip().upper()
         name = (name or "").strip()
         if not code or not name:
@@ -382,22 +382,15 @@ END
         if self.query("SELECT 1 FROM dbo.collections WHERE code=?", [code]):
             raise RuntimeError("Mã bộ sưu tập đã tồn tại")
 
-        with self.connect() as cn:
-            cur = cn.cursor()
-            try:
-                if self._proc_exists("usp_collection_create"):
-                    cur.execute("EXEC usp_collection_create ?, ?", (code, name))
-                else:
-                    cols = {r["name"] for r in self.query(
-                        "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.collections')"
-                    )}
-                    if "active" in cols:
-                        cur.execute("INSERT INTO dbo.collections(code,name,active) VALUES (?,?,1)", (code, name))
-                    else:
-                        cur.execute("INSERT INTO dbo.collections(code,name) VALUES (?,?)", (code, name))
-                cn.commit()
-            except pyodbc.IntegrityError:
-                raise RuntimeError("Mã bộ sưu tập đã tồn tại")
+        cur = self._ensure_cursor()
+        try:
+            if self._proc_exists("usp_collection_create"):
+                cur.execute("EXEC usp_collection_create ?, ?", (code, name))
+            else:
+                cur.execute("INSERT INTO dbo.collections(code,name) VALUES (?,?)", (code, name))
+            self.cnxn.commit()
+        except pyodbc.IntegrityError:
+            raise RuntimeError("Mã bộ sưu tập đã tồn tại")
 
         rid_row = self.query("SELECT id FROM dbo.collections WHERE code=?", [code])
         rid = int(rid_row[0]["id"]) if rid_row else None
@@ -697,46 +690,40 @@ END
         )
 
     def assign_products_to_collection(self, collection_id: int, product_ids: List[int]):
-        if not product_ids:
-            return
-        with self.connect() as cn:
-            cur = cn.cursor()
-            base = cur.execute(
-                "SELECT COALESCE(MAX(collection_order), 0) FROM dbo.products WHERE collection_id=?",
-                (collection_id,)
-            ).fetchval() or 0
-            for i, pid in enumerate(product_ids, start=1):
-                cur.execute(
-                    "UPDATE dbo.products SET collection_id=?, collection_order=? WHERE id=?",
-                    (collection_id, base + i, pid)
-                )
-            cn.commit()
+        if not product_ids: return
+        cur = self._ensure_cursor()
+        base = cur.execute(
+            "SELECT COALESCE(MAX(collection_order), 0) FROM dbo.products WHERE collection_id=?",
+            (collection_id,)
+        ).fetchval() or 0
+        for i, pid in enumerate(product_ids, start=1):
+            cur.execute(
+                "UPDATE dbo.products SET collection_id=?, collection_order=? WHERE id=?",
+                (collection_id, base + i, pid)
+            )
+        self.cnxn.commit()
         notify("products", "collection_assigned", product_ids, {"collection_id": collection_id})
 
     def remove_products_from_collection(self, product_ids: List[int]):
-        if not product_ids:
-            return
+        if not product_ids: return
         marks = ",".join("?" * len(product_ids))
-        with self.connect() as cn:
-            cur = cn.cursor()
-            cur.execute(
-                f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({marks})",
-                product_ids
-            )
-            cn.commit()
+        cur = self._ensure_cursor()
+        cur.execute(
+            f"UPDATE dbo.products SET collection_id=NULL, collection_order=NULL WHERE id IN ({marks})",
+            product_ids
+        )
+        self.cnxn.commit()
         notify("products", "collection_removed", product_ids, {})
 
     def reorder_collection(self, collection_id: int, ordered_product_ids: List[int]):
-        if not ordered_product_ids:
-            return
-        with self.connect() as cn:
-            cur = cn.cursor()
-            for idx, pid in enumerate(ordered_product_ids, start=1):
-                cur.execute(
-                    "UPDATE dbo.products SET collection_order=? WHERE id=? AND collection_id=?",
-                    (idx, pid, collection_id)
-                )
-            cn.commit()
+        if not ordered_product_ids: return
+        cur = self._ensure_cursor()
+        for idx, pid in enumerate(ordered_product_ids, start=1):
+            cur.execute(
+                "UPDATE dbo.products SET collection_order=? WHERE id=? AND collection_id=?",
+                (idx, pid, collection_id)
+            )
+        self.cnxn.commit()
         notify("products", "collection_reordered", ordered_product_ids, {"collection_id": collection_id})
 
     def list_status(self):

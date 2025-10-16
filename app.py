@@ -197,7 +197,6 @@ class MainWindow(QMainWindow):
             self._restore_tab_order()
         except Exception:
             pass
-        BUS.data_changed.connect(self._on_data_changed)
         self._add_brand_logo()
 
     def _tab_order_key(self):
@@ -272,7 +271,8 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     # DPI + app icon
     try:
-        QGuiApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        if hasattr(Qt, "AA_UseHighDpiPixmaps"):
+            QGuiApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
         app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "icon.png")))
     except Exception:
         pass

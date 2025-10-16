@@ -644,18 +644,34 @@ class ProductDialog(QDialog):
         self.img.setText("Không có hình ảnh")
 
     def _new_collection(self):
-        dlg = NewCollectionDialog(self)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        code, name = dlg.data()
-        if not code or not name:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã và Tên là bắt buộc."); return
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Tạo bộ sưu tập", "Tên bộ sưu tập:")
+        if not ok or not name.strip(): return
         try:
-            new_id = self.db.collection_create(code, name)
+            code = self._unique_collection_code(name)
+            new_id = self.db.collection_create(code, name.strip())
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}")
-            return
+            QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}"); return
         self._reload_collections_and_select(new_id)
+
+    def _code_from_name(self, name: str, maxlen: int = 32) -> str | None:
+        import re
+        s = (name or "").strip().upper()
+        if not s: return None
+        s = re.sub(r"\W+", "_", s, flags=re.UNICODE)
+        s = re.sub(r"_+", "_", s).strip("_")
+        return (s or "X")[:maxlen]
+
+    def _unique_collection_code(self, name: str) -> str:
+        base = self._code_from_name(name) or "X"
+        if not self.db.query("SELECT 1 FROM dbo.collections WHERE code=?", [base]):
+            return base
+        for i in range(1, 100):
+            suf = f"_{i:02d}"
+            cand = (base[:max(1, 32 - len(suf))] + suf)
+            if not self.db.query("SELECT 1 FROM dbo.collections WHERE code=?", [cand]):
+                return cand
+        raise RuntimeError("Không thể tạo mã bộ sưu tập duy nhất.")
 
     def _new_collection_old(self):
         # kept if referenced elsewhere
