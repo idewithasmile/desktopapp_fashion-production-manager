@@ -555,11 +555,30 @@ class ProductDialog(QDialog):
         form.addRow("Trạng thái:", self.cb_status)
         form.addRow("Bộ sưu tập:", self.cb_collection)
         form.addRow("", btn_new_coll)
+        
+        # Xưởng
+        self.cb_factory = QComboBox()
+        self.cb_factory.addItem("— Chưa chọn —", None)
+        try:
+            for r in self.db.list_factories_min():
+                self.cb_factory.addItem(r["nm"], int(r["id"]))
+        except Exception:
+            pass  # không làm vỡ dialog nếu DB chưa có dữ liệu
+        row_fac = QHBoxLayout(); row_fac.addWidget(self.cb_factory, 1)
+        btn_fac = QPushButton("➕ Xưởng"); btn_fac.clicked.connect(self._new_factory)  # hàm _new_factory bạn đã có
+        row_fac.addWidget(btn_fac)
+        w_fac = QWidget(); w_fac.setLayout(row_fac)
+        form.addRow("Xưởng:", w_fac)
         form.addRow("Sao chép BOM từ:", self.cb_clone)
         container = QWidget(self)
         container.setLayout(row_mat)
         form.addRow("Vải chính (tùy chọn):", container)
-        form.addRow("NCC vải chính (gợi ý):", self.cb_main_supplier)
+        # NCC vải chính với nút ➕ NCC
+        row_sup = QHBoxLayout(); row_sup.addWidget(self.cb_main_supplier, 1)
+        btn_sup = QPushButton("➕ NCC"); btn_sup.clicked.connect(self._new_supplier)  # viết như _new_factory nhưng dùng suppliers
+        row_sup.addWidget(btn_sup)
+        w_sup = QWidget(); w_sup.setLayout(row_sup)
+        form.addRow("NCC vải:", w_sup)
         lay.addLayout(form)
         self.img = QLabel("Không có hình ảnh")
         self.img.setFixedSize(220,160)
@@ -583,7 +602,7 @@ class ProductDialog(QDialog):
             self.cb_main_mat.addItem(f"{m['material_code']} - {m['material_name']}", m['material_code'])
         # NEW: NCC
         for s in self.db.list_suppliers():
-            self.cb_main_supplier.addItem(f"{s['supplier_code']} — {s['supplier_name']}", s['supplier_code'])
+            self.cb_main_supplier.addItem(f"{s['supplier_code']} — {s['supplier_name']}", int(s['id']))
         if not self.product_id:
             # mặc định status = IDEATION
             for i in range(self.cb_status.count()):
@@ -654,6 +673,37 @@ class ProductDialog(QDialog):
             QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}"); return
         self._reload_collections_and_select(new_id)
 
+    def _new_factory(self):
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        nm, ok = QInputDialog.getText(self, "Thêm xưởng", "Tên xưởng:")
+        if not ok or not nm.strip(): return
+        try:
+            fid = self.db.get_or_create_factory(nm.strip())
+            self.cb_factory.clear(); self.cb_factory.addItem("— Chưa chọn —", None)
+            for r in self.db.query("SELECT id, factory_name FROM dbo.factories ORDER BY factory_name", []):
+                self.cb_factory.addItem(r["factory_name"], int(r["id"]))
+            # chọn xưởng vừa tạo
+            for i in range(self.cb_factory.count()):
+                if self.cb_factory.itemData(i) == fid:
+                    self.cb_factory.setCurrentIndex(i); break
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e))
+
+    def _new_supplier(self):
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        nm, ok = QInputDialog.getText(self, "Thêm nhà cung cấp", "Tên NCC:")
+        if not ok or not nm.strip(): return
+        try:
+            sid = self.db.get_or_create_supplier(nm.strip())
+            self.cb_main_supplier.clear(); self.cb_main_supplier.addItem("— Chưa chọn —", None)
+            for r in self.db.query("SELECT id, supplier_name FROM dbo.suppliers ORDER BY supplier_name", []):
+                self.cb_main_supplier.addItem(r["supplier_name"], int(r["id"]))
+            for i in range(self.cb_main_supplier.count()):
+                if self.cb_main_supplier.itemData(i) == sid:
+                    self.cb_main_supplier.setCurrentIndex(i); break
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e))
+
     def _code_from_name(self, name: str, maxlen: int = 32) -> str | None:
         import re
         s = (name or "").strip().upper()
@@ -688,31 +738,43 @@ class ProductDialog(QDialog):
             QMessageBox.critical(self, "Lỗi", f"Tạo bộ sưu tập thất bại: {e}")
 
     def _save(self):
-        code = self.ed_code.text().strip().upper()
+        from PySide6.QtWidgets import QMessageBox
+        code = " ".join(self.ed_code.text().split()).strip()
         name = self.ed_name.text().strip()
-        sku  = self.ed_sku.text().strip() or None
-        status = self.cb_status.currentData()
-        coll_id = self.cb_collection.currentData()
+        pid  = getattr(self, "product_id", None)
 
-        if not code or not name:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã và Tên sản phẩm là bắt buộc."); return
+        if self.db.product_code_exists(code, pid):
+            QMessageBox.warning(self, "Mã trùng", "Mã sản phẩm đã tồn tại."); return
 
-        # NEW: chặn trùng mã
-        if self.product_id is None:
-            if self.db.product_exists(code):
-                QMessageBox.critical(self, "Trùng mã", f"Mã sản phẩm '{code}' đã tồn tại. Hãy dùng mã khác."); return
-        else:
-            if self.db.product_code_used_by_other(code, int(self.product_id)):
-                QMessageBox.critical(self, "Trùng mã", f"Mã '{code}' đã thuộc sản phẩm khác."); return
+        pid = pid or self.db.product_create_or_get(code, name)
 
-        # tạo/sửa sản phẩm
-        try:
-            self.db.upsert_product(code, name, sku, status)
-        except Exception as e:
-            QMessageBox.critical(self, "Lưu thất bại", str(e)); return
+        sup_val = self.cb_main_supplier.currentData() if self.cb_main_supplier.currentIndex() >= 0 else None
+        factory_val = self.cb_factory.currentData() if self.cb_factory.currentIndex() >= 0 else None
+        supplier_id = self.db.resolve_supplier_id(sup_val or self.cb_main_supplier.currentText())
+        factory_id  = self.db.resolve_factory_id(factory_val or self.cb_factory.currentText())
+        status_code = self.cb_status.currentData() if self.cb_status.currentIndex() >= 0 else None
+        coll_id     = self.cb_collection.currentData() if self.cb_collection.currentIndex() >= 0 else None
 
-        # lấy id sản phẩm để thao tác bộ sưu tập và ảnh
-        pid = self.product_id if self.product_id else self.db.product_id_by_code(code)
+        self.db.product_update_fields(
+            pid,
+            product_name=name or code,
+            factory_id=factory_id,
+            default_supplier_id=supplier_id,
+            status_code=status_code,
+            collection_id=coll_id
+        )
+        self.product_id = pid  # giữ lại cho lần sửa tiếp
+
+        # lưu vải chính + NCC ngay khi tạo
+        mcode = None
+        if hasattr(self, "cb_main_mat"):
+            mcode = self.cb_main_mat.currentData() or self.cb_main_mat.currentText().strip() or None
+        supplier_id = None
+        if hasattr(self, "cb_main_supplier") and self.cb_main_supplier.currentIndex() >= 0:
+            supplier_id = self.cb_main_supplier.currentData()
+
+        if mcode:
+            self.db.set_main_fabric(pid, code, mcode, supplier_id)
 
         # cập nhật bộ sưu tập: gán hoặc gỡ về NULL
         try:
@@ -733,13 +795,6 @@ class ProductDialog(QDialog):
         self.accept()
 
     def accept(self):
-        code = self.ed_code.text().strip()
-        if not code:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã sản phẩm bắt buộc.")
-            return
-        if self.db.product_code_exists(code):
-            QMessageBox.warning(self, "Trùng mã", f"Mã sản phẩm '{code}' đã tồn tại. Vui lòng chọn mã khác.")
-            return
         super().accept()
 
 class ProductListWidget(QWidget):
@@ -2667,6 +2722,11 @@ class ProductFormDialog(QDialog):
             self.cmb_sprint = QComboBox()
             self.cmb_sprint.addItem("—", None)
             [self.cmb_sprint.addItem(r["name"], r["id"]) for r in self.db.list_sprints()]
+            
+            # Combobox xưởng sản xuất
+            self.cb_factory = QComboBox()
+            self.cb_factory.addItem("—", None)
+            self._reload_factories_combo()
         
         # Tạo các tab nếu chưa có
         if self.tabs.count() == 0:
@@ -2674,6 +2734,14 @@ class ProductFormDialog(QDialog):
             w1 = QWidget(); f1 = QFormLayout(w1)
             f1.addRow("Mã", self.ed_code); f1.addRow("Tên", self.ed_name); f1.addRow("SKU", self.ed_sku)
             f1.addRow("Trạng thái", self.cmb_status); f1.addRow("Collection", self.cmb_collection); f1.addRow("Sprint", self.cmb_sprint)
+            
+            # Xưởng sản xuất với nút tạo mới
+            factory_row = QHBoxLayout()
+            factory_row.addWidget(self.cb_factory, 1)
+            self.btn_new_factory = QPushButton("➕ Xưởng")
+            self.btn_new_factory.clicked.connect(self._new_factory)
+            factory_row.addWidget(self.btn_new_factory)
+            f1.addRow("Xưởng", factory_row)
             self.tabs.addTab(w1, "Cơ bản")
             
             # Tab 2: Tổng quan
@@ -2836,11 +2904,45 @@ class ProductFormDialog(QDialog):
             QMessageBox.critical(self, "Lỗi", str(e))
 
     def _save(self):
-        code = self.ed_code.text().strip(); name=self.ed_name.text().strip(); sku=self.ed_sku.text().strip()
-        st = self.cmb_status.currentData(); coll=self.cmb_collection.currentData(); spr=self.cmb_sprint.currentData()
-        self.db.upsert_product(code, name, sku, st, coll, spr, None)  # progress None
-        if not self.pid:
-            self.pid = self.db.query("SELECT TOP 1 id FROM dbo.products WHERE product_code=?", [code])[0]["id"]
+        from PySide6.QtWidgets import QMessageBox
+        code = " ".join(self.ed_code.text().split()).strip()
+        name = self.ed_name.text().strip()
+        pid  = getattr(self, "product_id", None)
+
+        if self.db.product_code_exists(code, pid):
+            QMessageBox.warning(self, "Mã trùng", "Mã sản phẩm đã tồn tại."); return
+
+        pid = pid or self.db.product_create_or_get(code, name)
+
+        sup_val = self.cb_main_supplier.currentData() if self.cb_main_supplier.currentIndex() >= 0 else None
+        factory_val = self.cb_factory.currentData() if self.cb_factory.currentIndex() >= 0 else None
+        supplier_id = self.db.resolve_supplier_id(sup_val or self.cb_main_supplier.currentText())
+        factory_id  = self.db.resolve_factory_id(factory_val or self.cb_factory.currentText())
+        status_code = self.cmb_status.currentData() if self.cmb_status.currentIndex() >= 0 else None
+        coll_id     = self.cmb_collection.currentData() if self.cmb_collection.currentIndex() >= 0 else None
+
+        self.db.product_update_fields(
+            pid,
+            product_name=name or code,
+            factory_id=factory_id,
+            default_supplier_id=supplier_id,
+            status_code=status_code,
+            collection_id=coll_id
+        )
+        self.product_id = pid  # giữ lại cho lần sửa tiếp
+
+        # lưu vải chính + NCC ngay khi tạo
+        mcode = None
+        if hasattr(self, "cb_main_mat"):
+            mcode = self.cb_main_mat.currentData() or self.cb_main_mat.currentText().strip() or None
+        supplier_id = None
+        if hasattr(self, "cb_main_supplier") and self.cb_main_supplier.currentIndex() >= 0:
+            supplier_id = self.cb_main_supplier.currentData()
+
+        if mcode:
+            self.db.set_main_fabric(pid, code, mcode, supplier_id)
+
+        QMessageBox.information(self, "Đã lưu", "Sản phẩm đã được lưu.")
         self.accept()
 
     def _add_img(self):
@@ -2890,10 +2992,11 @@ class ProductFormDialog(QDialog):
         self._load()
 
     def _on_save_clicked(self):
-        code = self.ed_code.text().strip()
-        if self.db.product_code_exists(code, exclude_id=self.pid):
-            QMessageBox.warning(self, "Trùng mã", f"Mã sản phẩm '{code}' đã tồn tại. Vui lòng đổi mã khác.")
-            return
+        # Chuẩn hóa mã sản phẩm (gộp khoảng trắng)
+        code = " ".join(self.ed_code.text().split())
+        code = code.strip()
+        self.ed_code.setText(code)  # đồng bộ UI
+        
         # gọi hàm save hiện có nếu tồn tại, rồi đóng dialog
         for fn in ("save", "_save", "_do_save", "on_save"):
             f = getattr(self, fn, None)
@@ -3058,7 +3161,7 @@ class ProductFormDialog(QDialog):
         try:
             suppliers = self.db.list_suppliers()
             for s in suppliers:
-                self.cb_main_supplier.addItem(f"{s['supplier_code']} — {s['supplier_name']}", s['supplier_code'])
+                self.cb_main_supplier.addItem(f"{s['supplier_code']} — {s['supplier_name']}", int(s['id']))
         except Exception:
             pass
             
@@ -3080,11 +3183,11 @@ class ProductFormDialog(QDialog):
         self.cb_factory.clear()
         
         try:
-            factories = self.db.query("SELECT id, COALESCE(name,factory_name) AS nm FROM dbo.factories ORDER BY nm")
+            factories = self.db.list_factories_min()
             for f in factories:
                 self.cb_factory.addItem(f["nm"], f["id"])
         except Exception:
-            pass
+            pass  # không làm vỡ dialog nếu DB chưa có dữ liệu
             
         # Khôi phục lựa chọn nếu còn
         if cur is not None:
@@ -3093,3 +3196,55 @@ class ProductFormDialog(QDialog):
                     self.cb_factory.setCurrentIndex(i)
                     break
         self.cb_factory.blockSignals(False)
+
+    def _code_from_name(self, name: str, maxlen: int = 32) -> str:
+        import re
+        s = (name or "").strip().upper()
+        s = re.sub(r"\W+", "_", s, flags=re.UNICODE)
+        s = re.sub(r"_+", "_", s).strip("_")
+        return (s or "X")[:maxlen]
+
+    def _unique_factory_code(self, name: str) -> str:
+        base = self._code_from_name(name)
+        if not self.db.query("SELECT 1 FROM dbo.factories WHERE factory_code=?", [base]):
+            return base
+        for i in range(1, 100):
+            suf = f"_{i:02d}"
+            cand = (base[:max(1, 32 - len(suf))] + suf)
+            if not self.db.query("SELECT 1 FROM dbo.factories WHERE factory_code=?", [cand]):
+                return cand
+        raise RuntimeError("Không tạo được mã xưởng duy nhất.")
+
+    def _reload_factories_and_select(self, new_id: int | None = None):
+        """Reload combobox xưởng và chọn xưởng mới nếu có"""
+        self._reload_factories_combo()
+        if new_id:
+            # chọn đúng item mới
+            for i in range(self.cb_factory.count()):
+                if self.cb_factory.itemData(i) == new_id:
+                    self.cb_factory.setCurrentIndex(i)
+                    break
+
+    def _new_factory(self):
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        name, ok = QInputDialog.getText(self, "Thêm xưởng sản xuất", "Tên xưởng:")
+        if not ok or not name.strip(): 
+            return
+        try:
+            code = self._unique_factory_code(name)
+            # dùng hàm DB hiện có. Nếu bạn có sp, exec_proc cũng được.
+            cur = self.db._ensure_cursor()
+            # ưu tiên SP nếu có:
+            try:
+                cur.execute("EXEC dbo.usp_factory_upsert ?, ?, ?, ?, ?, ?, ?",
+                            (code, name.strip(), None, None, None, None, None))
+            except Exception:
+                cur.execute(
+                    "INSERT INTO dbo.factories(factory_code,factory_name) VALUES(?,?)",
+                    (code, name.strip())
+                )
+            self.db.cnxn.commit()
+            rid = self.db.query("SELECT id FROM dbo.factories WHERE factory_code=?", [code])[0]["id"]
+            self._reload_factories_and_select(int(rid))
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", f"Tạo xưởng thất bại: {e}")

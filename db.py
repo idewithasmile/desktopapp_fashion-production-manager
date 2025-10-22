@@ -10,11 +10,31 @@ class DatabaseManager:
         self.cnxn: Optional[pyodbc.Connection] = None
         self.cursor: Optional[pyodbc.Cursor] = None
 
+    # ----- context manager cho transaction -----
+    class _TxCursor:
+        def __init__(self, manager):
+            self._m = manager
+            self._cur = manager._ensure_cursor()
+        # Cho phép gọi y như cursor bình thường
+        def __getattr__(self, name):  # proxy execute, fetch*, etc.
+            return getattr(self._cur, name)
+        # Nếu code cũ dùng cn.cursor(), trả lại chính nó
+        def cursor(self):
+            return self._cur
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is None:
+                try: self._m.cnxn.commit()
+                except Exception: pass
+            else:
+                try: self._m.cnxn.rollback()
+                except Exception: pass
+            return False  # không nuốt exception
+
     # ----- kết nối ổn định -----
     def connect(self):
-        if self.cnxn: return
-        self.cnxn = pyodbc.connect(self.connection_string)
-        self.cursor = self.cnxn.cursor()
+        return self._TxCursor(self) if hasattr(self, "_TxCursor") else self._TxCursor(self)
 
     def close(self):
         try:
@@ -24,7 +44,9 @@ class DatabaseManager:
         self.cursor = None; self.cnxn = None
 
     def _ensure_cursor(self) -> pyodbc.Cursor:
-        if not self.cursor: self.connect()
+        if not self.cursor: 
+            self.cnxn = pyodbc.connect(self.connection_string)
+            self.cursor = self.cnxn.cursor()
         return self.cursor
 
     # ----- low-level -----
@@ -80,6 +102,110 @@ class DatabaseManager:
             JOIN sys.objects o ON o.object_id=c.object_id
             WHERE o.name=? AND o.schema_id=SCHEMA_ID(?) AND c.name=?
         """, [obj, sch, col]))
+
+    def set_main_fabric(self, *args):
+        """
+        Hỗ trợ 3 cách gọi:
+          set_main_fabric(product_code, material_code)
+          set_main_fabric(pid, product_code, material_code)
+          set_main_fabric(pid, product_code, material_code, supplier_id)
+        """
+        # --- Chuẩn hoá tham số
+        supplier_id = None
+        if len(args) == 2:
+            product_code, material_code = args
+            r = self.query("SELECT id FROM dbo.products WHERE product_code=?", [product_code])
+            if not r: return
+            pid = int(r[0]["id"])
+        elif len(args) == 3:
+            pid, product_code, material_code = args
+        elif len(args) == 4:
+            pid, product_code, material_code, supplier_id = args
+        else:
+            raise TypeError("set_main_fabric: số tham số không hợp lệ")
+
+        if not material_code: 
+            return
+
+        # --- Đảm bảo vật tư tồn tại
+        r = self.query("SELECT id, default_supplier_id FROM dbo.materials WHERE material_code=?", [material_code])
+        if r:
+            mid = int(r[0]["id"])
+        else:
+            cur = self._ensure_cursor()
+            cur.execute("INSERT INTO dbo.materials(material_code, material_name) VALUES(?,?)",
+                        (material_code, material_code))
+            self.cnxn.commit()
+            mid = int(self.query("SELECT id FROM dbo.materials WHERE material_code=?", [material_code])[0]["id"])
+
+        # --- Cập nhật default_supplier_id cho vật tư nếu có cột + có NCC
+        has_col = lambda tbl, col: bool(self.query(
+            "SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?",
+            [tbl, col]
+        ))
+        if supplier_id and has_col('dbo.materials','default_supplier_id'):
+            cur = self._ensure_cursor()
+            cur.execute("UPDATE dbo.materials SET default_supplier_id=? WHERE id=?", (int(supplier_id), mid))
+            self.cnxn.commit()
+
+        # --- Ghi vào sản phẩm nếu có cột
+        sets, vals = [], []
+        if has_col('dbo.products','main_fabric_id'):
+            sets.append("main_fabric_id=?"); vals.append(mid)
+        if supplier_id and has_col('dbo.products','main_supplier_id'):
+            sets.append("main_supplier_id=?"); vals.append(int(supplier_id))
+        if sets:
+            sql = f"UPDATE dbo.products SET {', '.join(sets)} WHERE id=?"
+            vals.append(pid)
+            cur = self._ensure_cursor(); cur.execute(sql, vals); self.cnxn.commit()
+
+        # --- Đồng bộ BOM (ưu tiên SP nếu có)
+        try:
+            if self._proc_exists("sp_bom_upsert"):
+                import json
+                payload = json.dumps([{
+                    "material_code": material_code,
+                    "per_unit_qty": 1,
+                    "wastage_pct": 0,
+                    "is_main_fabric": 1
+                }], ensure_ascii=False)
+                self.exec_proc("sp_bom_upsert", [product_code, 1, payload])
+            elif bool(self.query("SELECT 1 FROM sys.objects WHERE object_id=OBJECT_ID('dbo.bom_lines') AND type='U'")) \
+                 and bool(self.query("SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID('dbo.bom_lines') AND name='product_id'")):
+                cur = self._ensure_cursor()
+                cur.execute("UPDATE dbo.bom_lines SET is_main_fabric=0 WHERE product_id=?", (pid,))
+                cur.execute("""
+                    MERGE dbo.bom_lines AS t
+                    USING (SELECT ? AS product_id, ? AS material_id) s
+                    ON t.product_id=s.product_id AND t.material_id=s.material_id
+                    WHEN MATCHED THEN UPDATE SET is_main_fabric=1
+                    WHEN NOT MATCHED THEN
+                      INSERT(product_id, material_id, per_unit_qty, wastage_pct, is_main_fabric)
+                      VALUES(s.product_id, s.material_id, 1, 0, 1);
+                """, (pid, mid))
+                self.cnxn.commit()
+        except Exception:
+            pass
+
+    def resolve_supplier_id(self, v):
+        if v is None: return None
+        if isinstance(v, int): return v
+        s = str(v).strip()
+        if s.isdigit(): return int(s)
+        r = self.query("SELECT id FROM dbo.suppliers WHERE supplier_code=? OR supplier_name=?", [s, s])
+        if r: return int(r[0]["id"])
+        # không có thì tạo mới
+        return self.get_or_create_supplier(s)
+
+    def resolve_factory_id(self, v):
+        if v is None: return None
+        if isinstance(v, int): return v
+        s = str(v).strip()
+        if s.isdigit(): return int(s)
+        r = self.query("SELECT id FROM dbo.factories WHERE factory_code=? OR factory_name=?", [s, s])
+        if r: return int(r[0]["id"])
+        # không có thì tạo mới
+        return self.get_or_create_factory(s)
 
     # ----- chuẩn bị import -----
     def ensure_material_defaults(self):
@@ -362,17 +488,84 @@ END
         return int(rows[0]["id"]) if rows else None
 
     def product_code_exists(self, code: str, exclude_id: int | None = None) -> bool:
+        sql = "SELECT 1 FROM dbo.products WHERE UPPER(product_code)=UPPER(?)"
+        params = [code]
+        if exclude_id:
+            sql += " AND id<>?"
+            params.append(int(exclude_id))
+        return bool(self.query(sql, params))
+
+    def product_create_or_get(self, code: str, name: str | None = None) -> int:
         code = (code or "").strip()
-        if not code:
-            return False
-        if exclude_id is None:
-            rows = self.query("SELECT 1 FROM dbo.products WHERE product_code = ?", [code])
-        else:
-            rows = self.query(
-                "SELECT 1 FROM dbo.products WHERE product_code = ? AND id <> ?",
-                [code, int(exclude_id)],
-            )
-        return bool(rows)
+        nm = (name or code).strip() or code
+        cur = self._ensure_cursor()
+
+        # Tránh tạo trùng khi chạy song song
+        row = cur.execute(
+            "SELECT id FROM dbo.products WITH (UPDLOCK, HOLDLOCK) WHERE product_code=?",
+            (code,)
+        ).fetchone()
+        if row:
+            return int(row[0])
+
+        # Lấy ID bằng OUTPUT ... INTO + NOCOUNT, rồi duyệt nextset tới SELECT kết quả
+        sql = """
+        SET NOCOUNT ON;
+        DECLARE @t TABLE(id INT);
+        INSERT INTO dbo.products(product_code, product_name)
+          OUTPUT inserted.id INTO @t
+          VALUES (?, ?);
+        SELECT id FROM @t;
+        """
+        cur.execute(sql, (code, nm))
+
+        # Một số trigger/informational result gây lệch result set -> nextset() tới SELECT
+        while cur.description is None:
+            if not cur.nextset():
+                # fallback cuối cùng
+                self.cnxn.commit()
+                rid = self.query("SELECT id FROM dbo.products WHERE product_code=?", [code])[0]["id"]
+                return int(rid)
+
+        rid = int(cur.fetchone()[0])
+        self.cnxn.commit()
+        return rid
+
+    def product_update_fields(self, pid: int, **fields) -> None:
+        # Lấy danh sách cột thật của dbo.products
+        cols = {r["name"] for r in self.query(
+            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.products')"
+        )}
+
+        # Map alias -> cột thực tế nếu có
+        alias = {}
+        if "supplier_id" in cols:
+            alias["default_supplier_id"] = "supplier_id"
+        if "main_supplier_id" in cols:
+            alias["default_supplier_id"] = "main_supplier_id"
+        if "status" in cols:
+            alias["status_code"] = "status"
+        if "state" in cols:
+            alias["status_code"] = "state"
+
+        # Chỉ cập nhật cột tồn tại, bỏ None
+        sets, vals = [], []
+        for k, v in fields.items():
+            if v is None:
+                continue
+            col = alias.get(k, k)
+            if col in cols:
+                sets.append(f"{col}=?")
+                vals.append(v)
+
+        if not sets:
+            return
+
+        sql = f"UPDATE dbo.products SET {', '.join(sets)} WHERE id=?"
+        vals.append(pid)
+        cur = self._ensure_cursor()
+        cur.execute(sql, vals)
+        self.cnxn.commit()
 
     def collection_create(self, code: str, name: str) -> int | None:
         code = (code or "").strip().upper()
@@ -478,7 +671,7 @@ END
         if sprint_id:
             sql.append("AND p.sprint_id=?"); args.append(int(sprint_id))
         sql.append("AND COALESCE(v.progress_pct,0) BETWEEN ? AND ?"); args += [int(prog_min), int(prog_max)]
-        sql.append("ORDER BY p.updated_at DESC, p.id DESC")
+        sql.append("ORDER BY p.created_at DESC, p.id DESC")
         return self.query("\n".join(sql), args)
 
     def product_bom(self, product_code: str) -> List[Dict[str, Any]]:
@@ -879,17 +1072,6 @@ END
             FROM dbo.v_product_main_fabric WHERE product_id=?
         """, [int(product_id)])
 
-    def set_main_fabric(self, product_code: str, material_code: str):
-        sql = """
-        UPDATE bl
-        SET bl.is_main_fabric = CASE WHEN m.material_code = ? THEN 1 ELSE 0 END
-        FROM dbo.product_bom_lines bl
-        JOIN dbo.product_boms b  ON b.id = bl.bom_id AND b.is_active = 1
-        JOIN dbo.products p      ON p.id = b.product_id
-        JOIN dbo.materials m     ON m.id = bl.material_id
-        WHERE p.product_code = ?
-        """
-        self.execute(sql, [str(material_code), str(product_code)])
 
     def work_orders_for_timeline(self, factory_id: int | None = None,
                                  date_from: str | None = None,
@@ -1133,7 +1315,7 @@ END
             where.append("p.created_at < DATEADD(day, 1, CAST(? AS date))"); args.append(created_to)
 
         sql.append("WHERE " + " AND ".join(where))
-        sql.append("ORDER BY " + ("p.updated_at DESC" if has_updated else "p.product_code"))
+        sql.append("ORDER BY " + ("p.created_at DESC, p.id DESC" if has_created else "p.id DESC"))
         return self.query("\n".join(sql), args)
 
     def apply_main_fabric_from_staging(self) -> int:
@@ -1361,6 +1543,51 @@ END
             ORDER BY f.factory_code
         """)
 
+    def list_factories_min(self):
+        # Chọn cột tồn tại, tránh 'name' không có
+        cols = {r["name"] for r in self.query(
+            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.factories')"
+        )}
+        if "factory_name" in cols:
+            return self.query(
+                "SELECT id, factory_name AS nm FROM dbo.factories ORDER BY factory_name", []
+            )
+        else:
+            # fallback tối thiểu
+            return self.query(
+                "SELECT id, factory_code AS nm FROM dbo.factories ORDER BY factory_code", []
+            )
+
+    def get_or_create_factory(self, name: str) -> int:
+        import re
+        nm = (name or "").strip()
+        base = re.sub(r"\W+", "_", nm.upper()).strip("_") or "X"
+        code = base
+        i = 1
+        while self.query("SELECT 1 FROM dbo.factories WHERE factory_code=?", [code]):
+            i += 1
+            code = f"{base[:max(1,32-len(f'_{i:02d}'))]}_{i:02d}"
+            if i >= 99: raise RuntimeError("Không tạo được mã xưởng duy nhất")
+        cur = self._ensure_cursor()
+        cur.execute("INSERT INTO dbo.factories(factory_code,factory_name) VALUES(?,?)", (code, nm))
+        self.cnxn.commit()
+        return int(self.query("SELECT id FROM dbo.factories WHERE factory_code=?", [code])[0]["id"])
+
+    def get_or_create_supplier(self, name: str) -> int:
+        import re
+        nm = (name or "").strip()
+        base = re.sub(r"\W+", "_", nm.upper()).strip("_") or "NCC"
+        code = base
+        i = 0
+        while self.query("SELECT 1 FROM dbo.suppliers WHERE supplier_code=?", [code]):
+            i += 1
+            code = f"{base[:max(1,32-len(f'_{i:02d}'))]}_{i:02d}"
+            if i >= 99: raise RuntimeError("Không tạo được mã NCC duy nhất")
+        cur = self._ensure_cursor()
+        cur.execute("INSERT INTO dbo.suppliers(supplier_code,supplier_name) VALUES(?,?)", (code, nm))
+        self.cnxn.commit()
+        return int(self.query("SELECT id FROM dbo.suppliers WHERE supplier_code=?", [code])[0]["id"])
+
     def factory_upsert(self, factory_id: int | None, code: str, name: str, phone: str = "", email: str = "", address: str = "", contact: str = "", supplier_id: int | None = None):
         if factory_id:
             self.execute("""UPDATE dbo.factories
@@ -1397,3 +1624,23 @@ END
     def unlink_factory_supplier(self, factory_id: int, supplier_id: int):
         self.execute("DELETE FROM dbo.factory_suppliers WHERE factory_id=? AND supplier_id=?",
                      [factory_id, supplier_id])
+
+    def ensure_product_code_unique_constraint(self):
+        """Đảm bảo có unique constraint trên product_code để chặn trùng do race-condition"""
+        # Kiểm tra xem constraint đã tồn tại chưa
+        exists = self.query("""
+            SELECT 1 FROM sys.indexes 
+            WHERE name = 'UQ_products_product_code' 
+            AND object_id = OBJECT_ID('dbo.products')
+        """)
+        
+        if not exists:
+            try:
+                self.execute("""
+                    ALTER TABLE dbo.products
+                    ADD CONSTRAINT UQ_products_product_code UNIQUE(product_code)
+                """)
+                print("Đã thêm unique constraint UQ_products_product_code")
+            except Exception as e:
+                print(f"Không thể thêm unique constraint: {e}")
+                # Có thể do đã có dữ liệu trùng, cần xử lý trước
