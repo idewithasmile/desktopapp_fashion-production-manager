@@ -50,39 +50,47 @@ class DatabaseManager:
         return self.cursor
 
     # ----- low-level -----
-    def query(self, sql: str, params: Optional[list] = None) -> List[Dict[str, Any]]:
+    def query(self, sql, params=None):
         cur = self._ensure_cursor()
         cur.execute(sql, params or [])
+        while cur.description is None:
+            if not cur.nextset():
+                if self.cnxn: self.cnxn.commit()
+                return []
         cols = [d[0] for d in cur.description]
-        return [dict(zip(cols, row)) for row in cur.fetchall()]
+        rows = cur.fetchall()
+        if self.cnxn: self.cnxn.commit()
+        return [dict(zip(cols, r)) for r in rows]
 
     def execute(self, sql: str, params: Optional[list] = None) -> None:
         cur = self._ensure_cursor(); cur.execute(sql, params or []); self.cnxn.commit()
 
     def exec_proc(self, name: str, params: Iterable[Any] | None = None) -> None:
         cur = self._ensure_cursor()
-        plist = list(params or [])
-        placeholders = ",".join(["?"] * len(plist))
-        cur.execute(f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}", plist)
-        self.cnxn.commit()
+        p = list(params or [])
+        cur.execute(f"EXEC {name} " + ",".join(["?"]*len(p)) if p else f"EXEC {name}", p)
+        # consume all result sets to avoid leaving cursor in intermediate state
+        while cur.nextset():
+            pass
+        if self.cnxn: self.cnxn.commit()
 
-    def exec_proc_scalar(self, name: str, params: Iterable[Any] | None = None) -> int:
+    def exec_proc_scalar(self, name, params=None) -> int:
         cur = self._ensure_cursor()
-        plist = list(params or [])
-        placeholders = ",".join(["?"] * len(plist))
-        sql = f"EXEC {name} {placeholders}" if placeholders else f"EXEC {name}"
-        try:
-            cur.execute(sql, plist)
-            row = cur.fetchone()
-        except pyodbc.ProgrammingError:
-            # SP không trả resultset
-            self.cnxn.commit()
-            return 0
-        self.cnxn.commit()
-        return int(row[0]) if row and row[0] is not None else 0
+        p = list(params or [])
+        cur.execute(f"EXEC {name} " + ",".join("?"*len(p)) if p else f"EXEC {name}", p)
+        val = self._fetch_scalar(cur)
+        if self.cnxn: self.cnxn.commit()
+        return val
 
     def _first(self, sql: str, params=None):
         rows = self.query(sql, params or []); return rows[0] if rows else None
+
+    def _fetch_scalar(self, cur) -> int:
+        while cur.description is None:
+            if not cur.nextset():
+                return 0
+        row = cur.fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
 
     def _split_schema_obj(self, name: str) -> tuple[str, str]:
         p = name.strip().strip("[]").split(".", 1)
@@ -811,7 +819,58 @@ END
         return self.query("SELECT id, product_code, product_name FROM dbo.products ORDER BY product_code")
 
     def list_materials(self):
-        return self.query("SELECT id, material_code, material_name FROM dbo.materials ORDER BY material_name")
+        return self.query("""
+          SELECT id, material_code, material_name, material_type, unit, default_supplier_id
+          FROM dbo.materials ORDER BY material_name
+        """)
+
+    def list_product_boms(self, product_code: str):
+        sql = """
+        SELECT b.id AS bom_id, b.version_no, b.is_active, b.supplier_id, s.supplier_name,
+               COALESCE(b.note,'') AS note, COUNT(bl.id) AS line_count
+        FROM dbo.products p
+        JOIN dbo.product_boms b ON b.product_id=p.id
+        LEFT JOIN dbo.suppliers s ON s.id=b.supplier_id
+        LEFT JOIN dbo.product_bom_lines bl ON bl.bom_id=b.id
+        WHERE p.product_code=?
+        GROUP BY b.id,b.version_no,b.is_active,b.supplier_id,s.supplier_name,b.note
+        ORDER BY b.is_active DESC, b.version_no DESC
+        """
+        return self.query(sql, [product_code])
+
+    def get_active_bom_for_supplier(self, product_code: str, supplier_id: int | None):
+        sql = """
+        SELECT TOP(1) b.id AS bom_id, b.version_no, b.supplier_id, s.supplier_name, b.note
+        FROM dbo.products p
+        JOIN dbo.product_boms b ON b.product_id=p.id AND b.is_active=1
+        LEFT JOIN dbo.suppliers s ON s.id=b.supplier_id
+        WHERE p.product_code=? AND ( (b.supplier_id IS NULL AND ? IS NULL) OR b.supplier_id=? )
+        ORDER BY b.version_no DESC
+        """
+        return self._first(sql, [product_code, supplier_id, supplier_id])
+
+    def product_bom_with_supplier(self, product_code: str, supplier_id: int | None):
+        sql = """
+        SELECT m.material_code, m.material_name, m.material_type, m.unit,
+               bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
+        FROM dbo.products p
+        JOIN dbo.product_boms b ON b.product_id=p.id AND b.is_active=1
+        JOIN dbo.product_bom_lines bl ON bl.bom_id=b.id
+        JOIN dbo.materials m ON m.id=bl.material_id
+        WHERE p.product_code=? AND ( (b.supplier_id IS NULL AND ? IS NULL) OR b.supplier_id=? )
+        ORDER BY bl.is_main_fabric DESC, m.material_name
+        """
+        return self.query(sql, [product_code, supplier_id, supplier_id])
+
+    def list_fabrics_of_supplier(self, supplier_id: int):
+        return self.query("""
+          SELECT material_code, material_name, unit
+          FROM dbo.materials WHERE default_supplier_id=? ORDER BY material_code
+        """, [int(supplier_id)])
+
+    def set_material_supplier(self, material_code: str, supplier_id: int | None):
+        self.execute("UPDATE dbo.materials SET default_supplier_id=? WHERE material_code=?",
+                     [supplier_id, material_code])
 
     def active_bom_lines_of(self, product_code: str):
         sql = """
@@ -825,9 +884,12 @@ END
         """
         return self.query(sql, [product_code])
 
-    def bom_upsert(self, product_code: str, version_no: int, note: str | None, lines: list[dict]):
+    def bom_upsert(self, product_code: str, version_no: int,
+                   supplier_id: int | None, note: str | None, lines: list[dict]):
         import json
-        self.exec_proc("sp_bom_upsert", [product_code, version_no, note, json.dumps(lines, ensure_ascii=False)])
+        payload = json.dumps(lines, ensure_ascii=False)
+        # SP mới: (@product_code, @version_no, @supplier_id, @note, @lines_json)
+        self.exec_proc("sp_bom_upsert", [product_code, version_no, supplier_id, note, payload])
 
     def upsert_product(self, code: str, name: str, sku: str | None, status: str,
                        collection_id: int | None = None, sprint_id: int | None = None, progress: int | None = None) -> None:
@@ -1460,14 +1522,11 @@ END
         JOIN @RB s ON s.bom_id = x.bom_id
         WHERE x.is_main_fabric = 1 AND x.material_id <> s.mid;
 
-        SELECT @n = COUNT(DISTINCT pid) FROM @RB;
-        SELECT @n;
+        SELECT @@ROWCOUNT;
         """
         cur = self._ensure_cursor()
         cur.execute(sql)
-        n = int((cur.fetchone() or [0])[0])
-        self.cnxn.commit()
-        return n
+        n = self._fetch_scalar(cur); self.cnxn.commit(); return n
 
     def upsert_factories_from_staging(self) -> int:
         cur = self._ensure_cursor()
@@ -1497,7 +1556,7 @@ END
           );
           SELECT @@ROWCOUNT;
         """)
-        n = int((cur.fetchone() or [0])[0]); self.cnxn.commit(); return n
+        n = self._fetch_scalar(cur); self.cnxn.commit(); return n
 
     def update_product_plan_factory_from_staging(self) -> tuple[int,int]:
         # planned_qty
@@ -1513,7 +1572,7 @@ END
               WHERE s.planned_qty IS NOT NULL;
               SELECT @@ROWCOUNT;
             """)
-            n_plan = int((cur.fetchone() or [0])[0]); self.cnxn.commit()
+            n_plan = self._fetch_scalar(cur); self.cnxn.commit()
         # factory_id
         if self._col_exists("dbo.products","factory_id"):
             name_col = "name" if self._col_exists("dbo.factories","name") else \
@@ -1531,7 +1590,7 @@ END
                   WHERE s.factory_name IS NOT NULL;
                   SELECT @@ROWCOUNT;
                 """)
-                n_fac = int((cur.fetchone() or [0])[0]); self.cnxn.commit()
+                n_fac = self._fetch_scalar(cur); self.cnxn.commit()
         return n_plan, n_fac
 
     def list_factories(self):

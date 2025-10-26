@@ -243,6 +243,29 @@ def normalize_status(v: str) -> tuple[str, str]:
         return k, STATUS_VI[k]
     return s, s
 
+# Code generation helpers
+import re
+
+def normalize_code(name: str, default="X"):
+    s = (name or "").upper()
+    s = re.sub(r"[^\w]+", "_", s, flags=re.ASCII)  # chỉ A-Z0-9_
+    s = re.sub(r"_+", "_", s).strip("_")
+    s = re.sub(r"\d+$", "", s).strip("_")          # bỏ số ở cuối tên
+    return s or default
+
+def unique_code(db, table: str, col: str, base: str, maxlen=64, batch_seen: set[str] | None=None) -> str:
+    base = base[:maxlen]
+    def exists(code: str) -> bool:
+        if batch_seen and code.upper() in batch_seen: return True
+        return bool(db.query(f"SELECT 1 FROM {table} WHERE UPPER({col})=UPPER(?)", [code]))
+    if not exists(base): return base
+    n = 1
+    while True:
+        suf = f"_{n:02d}"
+        code = (base[:maxlen-len(suf)]).rstrip("_") + suf
+        if not exists(code): return code
+        n += 1
+
 # Safe image loader to avoid libpng spam when blobs are corrupt
 def pm_from_blob_safe(blob) -> QPixmap:  # override imported name locally
     if not blob:
@@ -409,17 +432,18 @@ def get_or_create_collection(self, name: str) -> int | None:
         "INSERT INTO dbo.collections(code,name) OUTPUT inserted.id AS id VALUES(?,?)",
         [code, name])
 
-def get_or_create_supplier(self, name: str) -> int | None:
-    nm = canon(name)
-    if not nm: return None
-    rows = self.db.query("SELECT id, supplier_name FROM dbo.suppliers", [])
-    fx = FuzzyIndex(rows, key_fn=lambda r: r["supplier_name"], id_fn=lambda r: int(r["id"]))
-    m = fx.match(name, min_score=90)
-    if m: return int(m["id"])
-    return self._insert_and_get_id(
-        "INSERT INTO dbo.suppliers(supplier_name) OUTPUT inserted.id AS id VALUES(?)",
-        [name])
-
+    def get_or_create_supplier(self, name: str) -> int | None:
+        if not name: return None
+        # tìm trùng theo tên
+        rows = self.db.query("SELECT id, supplier_name FROM dbo.suppliers", [])
+        for r in rows:
+            if (r["supplier_name"] or "").strip().lower() == name.strip().lower():
+                return int(r["id"])
+        # sinh mã chuẩn, chỉ thêm _01 nếu trùng
+        base = _normalize_code_from_name(name)
+        code = _unique_code(self.db, "dbo.suppliers", "supplier_code", base, 64)
+        row = self.db.query("INSERT INTO dbo.suppliers(supplier_code, supplier_name) OUTPUT inserted.id AS id VALUES(?,?)", [code, name])
+        return int(row[0]["id"]) if row else None
 def get_or_create_material(self, name_or_code: str, supplier_name: str|None=None) -> str | None:
     s = (name_or_code or "").strip()
     if not s: return None
@@ -444,17 +468,15 @@ def get_or_create_material(self, name_or_code: str, supplier_name: str|None=None
 
 def get_or_create_factory(self, name: str) -> int | None:
     if not name: return None
-    # tên cột khác nhau giữa DB: 'name' hoặc 'factory_name'
-    name_col = "name" if self._col_exists("dbo.factories", "name") \
-              else ("factory_name" if self._col_exists("dbo.factories", "factory_name") else None)
-    if not name_col: return None
+    name_col = "factory_name"
+    code_col = "factory_code"
     rows = self.db.query(f"SELECT id, {name_col} AS nm FROM dbo.factories", [])
     fx = FuzzyIndex(rows, key_fn=lambda r: r["nm"], id_fn=lambda r: int(r["id"]))
     m = fx.match(name, min_score=90)
     if m: return int(m["id"])
-    return self._insert_and_get_id(
-        f"INSERT INTO dbo.factories({name_col}) OUTPUT inserted.id AS id VALUES(?)",
-        [name])
+    code = self._safe_code(name, "dbo.factories", code_col, maxlen=64)
+    row = self.db.query(f"INSERT INTO dbo.factories({code_col},{name_col}) OUTPUT inserted.id AS id VALUES(?,?)", [code, name])
+    return int(row[0]["id"]) if row else None
 
 class ProductUpdateConfirmDialog(QDialog):
     """Xác nhận cập nhật khi trùng mã: bảng 3 cột dọc (thuộc tính, cũ, mới)."""
@@ -1124,19 +1146,15 @@ class ProductsManagementWidget(QWidget):
         return int(row["id"]) if row and row.get("id") is not None else None
 
     def get_or_create_supplier(self, name: str) -> int | None:
-        name = "" if name is None else str(name).strip()
         if not name: return None
-        r = self._first("SELECT id FROM dbo.suppliers WHERE supplier_name=?", [name])
+        r = self._first("SELECT id FROM dbo.suppliers WHERE LOWER(supplier_name)=LOWER(?)", [name])
         if r: return int(r["id"])
-        # luôn cấp mã vì nhiều DB set NOT NULL cho mã NCC
-        sup_code_col = "supplier_code" if self._col_exists("dbo.suppliers", "supplier_code") else ("code" if self._col_exists("dbo.suppliers","code") else None)
-        cols, vals = ["supplier_name"], [name]
-        if sup_code_col:
-            sup_code = self._safe_code(name, "dbo.suppliers", sup_code_col)
-            cols.append(sup_code_col); vals.append(sup_code)
-        placeholders = ",".join(["?"] * len(vals))
-        row = self._first(f"INSERT INTO dbo.suppliers({','.join(cols)}) OUTPUT inserted.id AS id VALUES({placeholders})", vals)
-        return int(row["id"]) if row else None
+        base = normalize_code(name, default="NCC")
+        code = unique_code(self.db, "dbo.suppliers", "supplier_code", base, 64)
+        return self._insert_and_get_id(
+            "INSERT INTO dbo.suppliers(supplier_code,supplier_name) OUTPUT inserted.id VALUES(?,?)",
+            [code, name]
+        )
 
     def _material_type_meta(self):
         r = self._first(
@@ -1211,15 +1229,10 @@ class ProductsManagementWidget(QWidget):
 
     def get_or_create_factory(self, name: str) -> int | None:
         if not name: return None
-        # tìm gần đúng theo tên
-        rows = self.db.query("SELECT id, factory_name AS nm FROM dbo.factories", [])
-        fx = FuzzyIndex(rows, key_fn=lambda r: r["nm"], id_fn=lambda r: int(r["id"]))
-        m = fx.match(name, min_score=90)
-        if m: return int(m["id"])
-        # sinh code từ tên
-        base = re.sub(r"[^A-Za-z0-9_]", "_", (name or "").strip().upper()).strip("_")
-        if not base: base = "FAC"
-        code = (base[:50] + f"{abs(hash(name))%10000:04d}")[:64]
+        r = self._first("SELECT id FROM dbo.factories WHERE LOWER(factory_name)=LOWER(?)", [name]) 
+        if r: return int(r["id"])
+        base = normalize_code(name, default="XUONG")
+        code = unique_code(self.db, "dbo.factories", "factory_code", base, 64)
         return self._insert_and_get_id(
             "INSERT INTO dbo.factories(factory_code,factory_name) OUTPUT inserted.id VALUES(?,?)",
             [code, name]
@@ -1695,6 +1708,7 @@ class ProductsManagementWidget(QWidget):
             flt = self.filters()
 
         rows = self.db.product_full_table(**flt)
+        self._rows_cache = rows
         self._fill_table(rows)
         self._fill_grid(rows)
         if hasattr(self, "_refresh_clear_style"):
@@ -1718,6 +1732,17 @@ class ProductsManagementWidget(QWidget):
         self._refresh_clear_style()
 
     def _fill_table(self, rows):
+        self._reentrant = True
+        self.tbl.setSortingEnabled(False)
+        self.tbl.blockSignals(True)
+        
+        # Clean up old cell widgets first
+        for r in range(self.tbl.rowCount()):
+            for c in range(self.tbl.columnCount()):
+                w = self.tbl.cellWidget(r, c)
+                if w: w.deleteLater()
+                
+        self.tbl.clearContents()
         self.tbl.setRowCount(0)
         for r in rows:
             row = self.tbl.rowCount(); self.tbl.insertRow(row)
@@ -1773,7 +1798,10 @@ class ProductsManagementWidget(QWidget):
                     it.setData(Qt.UserRole, int(r["id"]))
                 self.tbl.setItem(row, c, it)
 
+        self.tbl.blockSignals(False)
+        self.tbl.setSortingEnabled(True)
         QTimer.singleShot(0, self.reflow)
+        self._reentrant = False
 
     def _fill_grid(self, rows):
         self.grid.clear()
@@ -2049,7 +2077,7 @@ class ProductsManagementWidget(QWidget):
             mcode = get_or_create_material(self, mf, sup)
             if mcode:
                 try:
-                    self.db.bom_upsert(code, 1, None, [{
+                    self.db.bom_upsert(code, 1, None, None, [{
                         "material_code": mcode, "per_unit_qty": None,
                         "wastage_pct": None, "is_main_fabric": 1
                     }])
@@ -2137,6 +2165,45 @@ class ProductsManagementWidget(QWidget):
             "Xưởng": "factory_name",
         }
         df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
+
+        # Nếu thiếu cột Tên thì dừng
+        if "product_name" not in df.columns:
+            QMessageBox.warning(self, "Thiếu cột", "Cần cột 'Tên' trong file."); return
+
+        def _gen_base(s: str) -> str:
+            s = (s or "").upper().replace(" ", "_")
+            return "".join(ch for ch in s if ch.isalnum() or ch == "_") or "X"
+
+        if "product_code" not in df.columns:
+            # tự sinh toàn bộ mã khi file không có cột “Mã”
+            seen = set(x["product_code"] for x in self.db.query("SELECT product_code FROM dbo.products", []))
+            codes = []
+            cnt = {}
+            for _, r in df.iterrows():
+                base = _gen_base(r.get("product_name", ""))
+                cur = base
+                k = base
+                cnt[k] = cnt.get(k, 0)
+                while cur in seen or cur in codes:
+                    cnt[k] += 1
+                    suf = f"_{cnt[k]}"
+                    cur = (base[:128-len(suf)] + suf)
+                codes.append(cur)
+            df["product_code"] = codes
+        else:
+            # điền mã thiếu theo tên
+            seen = set(x["product_code"] for x in self.db.query("SELECT product_code FROM dbo.products", []))
+            used = set()
+            def _fill(row):
+                code = (row.get("product_code") or "").strip()
+                if code: 
+                    used.add(code.upper()); return code.upper()
+                base = _gen_base(row.get("product_name", ""))
+                cur = base; i = 1
+                while cur.upper() in seen or cur.upper() in used:
+                    suf = f"_{i}"; cur = base[:128-len(suf)] + suf; i += 1
+                used.add(cur.upper()); return cur
+            df["product_code"] = df.apply(_fill, axis=1)
 
         # giữ dữ liệu bổ sung để update sau staging (không đưa vào staging)
         extra = {}
@@ -2465,7 +2532,7 @@ JOIN dbo.stg_products s
                             "is_main_fabric": 1
                         }]
                         try:
-                            self.db.bom_upsert(code, 1, None, lines)
+                            self.db.bom_upsert(code, 1, None, None, lines)
                         except Exception:
                             pass
 

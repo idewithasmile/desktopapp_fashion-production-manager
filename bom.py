@@ -379,7 +379,7 @@ class BOMWidget(QWidget):
             QMessageBox.critical(self, "Dữ liệu không hợp lệ", str(e)); return
 
         try:
-            self.db.bom_upsert(code, self._edit_version or 0, None, lines)
+            self.db.bom_upsert(code, self._edit_version or 0, None, None, lines)
             QMessageBox.information(self, "Thành công", "Đã lưu BOM")
             try:
                 pid = self.db.product_id_by_code(code)
