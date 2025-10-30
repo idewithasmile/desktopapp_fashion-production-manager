@@ -156,3 +156,239 @@ GRANT EXECUTE ON dbo.sp_bom_upsert          TO app_executor;
 GO
 
 
+
+/* A) CỘT VÀ FK */
+IF COL_LENGTH('dbo.products','main_fabric_id') IS NULL
+    ALTER TABLE dbo.products ADD main_fabric_id INT NULL;
+IF COL_LENGTH('dbo.products','main_supplier_id') IS NULL
+    ALTER TABLE dbo.products ADD main_supplier_id INT NULL;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_products_main_fabric')
+    ALTER TABLE dbo.products 
+      ADD CONSTRAINT FK_products_main_fabric FOREIGN KEY (main_fabric_id) REFERENCES dbo.materials(id);
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_products_main_supplier')
+    ALTER TABLE dbo.products 
+      ADD CONSTRAINT FK_products_main_supplier FOREIGN KEY (main_supplier_id) REFERENCES dbo.suppliers(id);
+GO
+
+/* B) VIEW: CHỈ tạo/ALTER khi đúng loại; nếu tên đã bị table/synonym chiếm thì BỎ QUA */
+SET ANSI_NULLS ON; 
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.bom_lines') AND type = 'V')
+BEGIN
+    EXEC(N'
+    ALTER VIEW dbo.bom_lines AS
+    SELECT bl.id, b.product_id, bl.material_id, bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
+    FROM dbo.product_bom_lines bl
+    JOIN dbo.product_boms b ON b.id = bl.bom_id
+    WHERE b.is_active = 1;
+    ');
+END
+ELSE IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.bom_lines'))
+BEGIN
+    EXEC(N'
+    CREATE VIEW dbo.bom_lines AS
+    SELECT bl.id, b.product_id, bl.material_id, bl.per_unit_qty, bl.wastage_pct, bl.is_main_fabric
+    FROM dbo.product_bom_lines bl
+    JOIN dbo.product_boms b ON b.id = bl.bom_id
+    WHERE b.is_active = 1;
+    ');
+END
+-- nếu dbo.bom_lines tồn tại nhưng KHÔNG phải VIEW => bỏ qua
+GO
+
+SET ANSI_NULLS ON; 
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.boms') AND type = 'V')
+BEGIN
+    EXEC(N'
+    ALTER VIEW dbo.boms AS
+    SELECT id AS bom_id, product_id, version_no, supplier_id, is_active, note
+    FROM dbo.product_boms;
+    ');
+END
+ELSE IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.boms'))
+BEGIN
+    EXEC(N'
+    CREATE VIEW dbo.boms AS
+    SELECT id AS bom_id, product_id, version_no, supplier_id, is_active, note
+    FROM dbo.product_boms;
+    ');
+END
+-- nếu dbo.boms tồn tại nhưng KHÔNG phải VIEW => bỏ qua
+GO
+
+/* C) STAGING CỘT THIẾU */
+IF COL_LENGTH('dbo.stg_products','factory_name') IS NULL
+    ALTER TABLE dbo.stg_products ADD factory_name NVARCHAR(255) NULL;
+IF COL_LENGTH('dbo.stg_products','planned_qty') IS NULL
+    ALTER TABLE dbo.stg_products ADD planned_qty DECIMAL(18,4) NULL;
+GO
+
+/* D) UNIQUE CHO product_code: chỉ thêm nếu chưa có */
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.key_constraints
+    WHERE name = 'UQ_products_product_code'
+      AND parent_object_id = OBJECT_ID('dbo.products')
+)
+BEGIN
+    ALTER TABLE dbo.products
+      ADD CONSTRAINT UQ_products_product_code UNIQUE(product_code);
+END
+GO
+
+
+
+/* ===== View cho BOM lines (idempotent) ===== */
+SET ANSI_NULLS ON;
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+
+IF EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.v_product_bom_lines') AND type = 'V')
+BEGIN
+    EXEC(N'
+    ALTER VIEW dbo.v_product_bom_lines AS
+    SELECT
+        p.product_code,
+        p.product_name,
+        b.id              AS bom_id,
+        b.version_no,
+        b.is_active,
+        b.supplier_id,
+        s.supplier_name,
+        bl.per_unit_qty,
+        bl.wastage_pct,
+        bl.is_main_fabric,
+        m.material_code,
+        m.material_name,
+        m.material_type,
+        m.unit
+    FROM dbo.product_boms b
+    JOIN dbo.products p        ON p.id = b.product_id
+    JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
+    JOIN dbo.materials m       ON m.id = bl.material_id
+    LEFT JOIN dbo.suppliers s  ON s.id = b.supplier_id;
+    ');
+END
+ELSE IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.v_product_bom_lines'))
+BEGIN
+    EXEC(N'
+    CREATE VIEW dbo.v_product_bom_lines AS
+    SELECT
+        p.product_code,
+        p.product_name,
+        b.id              AS bom_id,
+        b.version_no,
+        b.is_active,
+        b.supplier_id,
+        s.supplier_name,
+        bl.per_unit_qty,
+        bl.wastage_pct,
+        bl.is_main_fabric,
+        m.material_code,
+        m.material_name,
+        m.material_type,
+        m.unit
+    FROM dbo.product_boms b
+    JOIN dbo.products p        ON p.id = b.product_id
+    JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
+    JOIN dbo.materials m       ON m.id = bl.material_id
+    LEFT JOIN dbo.suppliers s  ON s.id = b.supplier_id;
+    ');
+END
+GO
+
+/* ===== Backfill 2 cột nếu CHÚNG ĐÃ TỒN TẠI (an toàn) ===== */
+IF COL_LENGTH('dbo.products','main_fabric_id') IS NOT NULL
+BEGIN
+    ;WITH mf AS (
+      SELECT p.id AS product_id,
+             MAX(CASE WHEN bl.is_main_fabric = 1 THEN m.id END) AS main_fabric_id
+      FROM dbo.product_boms b
+      JOIN dbo.product_bom_lines bl ON bl.bom_id = b.id
+      JOIN dbo.materials m ON m.id = bl.material_id
+      JOIN dbo.products p ON p.id = b.product_id
+      WHERE b.is_active = 1
+      GROUP BY p.id
+    )
+    UPDATE p
+    SET p.main_fabric_id = mf.main_fabric_id
+    FROM dbo.products p
+    JOIN mf ON mf.product_id = p.id
+    WHERE p.main_fabric_id IS NULL AND mf.main_fabric_id IS NOT NULL;
+END
+GO
+
+IF COL_LENGTH('dbo.products','main_supplier_id') IS NOT NULL
+BEGIN
+    UPDATE p
+    SET p.main_supplier_id = m.default_supplier_id
+    FROM dbo.products p
+    JOIN dbo.materials m ON m.id = p.main_fabric_id
+    WHERE p.main_supplier_id IS NULL AND m.default_supplier_id IS NOT NULL;
+END
+GO
+
+
+-- Đặt ở ngay đầu mỗi stored procedure import hoặc script batch import
+SET NOCOUNT ON;
+
+
+--====================================================================================================
+
+
+/* 1) Chuẩn hoá dbo.bom_lines -> VIEW */
+IF OBJECT_ID('dbo.bom_lines') IS NOT NULL
+BEGIN
+    DECLARE @t NVARCHAR(2) = (SELECT type FROM sys.objects WHERE object_id = OBJECT_ID('dbo.bom_lines'));
+    IF @t = 'V' DROP VIEW dbo.bom_lines;
+    ELSE IF @t = 'U' DROP TABLE dbo.bom_lines;
+    ELSE IF @t IN ('P','PC') DROP PROCEDURE dbo.bom_lines;
+    ELSE IF @t IN ('FN','IF','TF') DROP FUNCTION dbo.bom_lines;
+END
+GO
+CREATE VIEW dbo.bom_lines
+AS
+SELECT 
+    bl.id,
+    b.product_id,
+    bl.material_id,
+    bl.per_unit_qty,
+    bl.wastage_pct,
+    bl.is_main_fabric
+FROM dbo.product_bom_lines bl
+JOIN dbo.product_boms b ON b.id = bl.bom_id
+WHERE b.is_active = 1;
+GO
+
+/* 2) Chuẩn hoá dbo.boms -> VIEW */
+IF OBJECT_ID('dbo.boms') IS NOT NULL
+BEGIN
+    DECLARE @t NVARCHAR(2) = (SELECT type FROM sys.objects WHERE object_id = OBJECT_ID('dbo.boms'));
+    IF @t = 'V' DROP VIEW dbo.boms;
+    ELSE IF @t = 'U' DROP TABLE dbo.boms;
+    ELSE IF @t IN ('P','PC') DROP PROCEDURE dbo.boms;
+    ELSE IF @t IN ('FN','IF','TF') DROP FUNCTION dbo.boms;
+END
+GO
+CREATE VIEW dbo.boms
+AS
+SELECT 
+    id AS bom_id,
+    product_id,
+    version_no,
+    supplier_id,
+    is_active,
+    note
+FROM dbo.product_boms;
+GO
+
