@@ -468,12 +468,18 @@ def get_or_create_material(self, name_or_code: str, supplier_name: str|None=None
 
 def get_or_create_factory(self, name: str) -> int | None:
     if not name: return None
-    name_col = "factory_name"
+    # Remove asterisk from factory name
+    name = name.replace('*', '').strip()
+    
+    # First try exact match
+    name_col = "factory_name" 
     code_col = "factory_code"
     rows = self.db.query(f"SELECT id, {name_col} AS nm FROM dbo.factories", [])
     fx = FuzzyIndex(rows, key_fn=lambda r: r["nm"], id_fn=lambda r: int(r["id"]))
     m = fx.match(name, min_score=90)
     if m: return int(m["id"])
+    
+    # Create new factory with cleaned name/code
     code = self._safe_code(name, "dbo.factories", code_col, maxlen=64)
     row = self.db.query(f"INSERT INTO dbo.factories({code_col},{name_col}) OUTPUT inserted.id AS id VALUES(?,?)", [code, name])
     return int(row[0]["id"]) if row else None

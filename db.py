@@ -1539,11 +1539,18 @@ END
           ),
           X AS (
             SELECT fname,
-                   -- sinh code: viết hoa + thay khoảng trắng/ký tự hay gặp, kèm 4 số hash tránh trùng
+                   -- sinh code: viết hoa, thay ký tự lạ, loại '*' và cắt số đuôi
                    code = LEFT(
-                             UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(fname,' ','_'),'-','_'),'.',''),',',''),'/','')) 
-                             + RIGHT(CONVERT(varchar(8), ABS(CHECKSUM(fname))), 4)
-                          , 64)
+                            REVERSE(SUBSTRING(
+                              REVERSE(
+                                UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(fname,' ','_'),'-','_'),'.',''),',',''),'/',''),'*',''))
+                              ),
+                              PATINDEX('%[^0-9]%', REVERSE(
+                                UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(fname,' ','_'),'-','_'),'.',''),',',''),'/',''),'*',''))
+                              )),
+                              4000
+                            )),
+                          64)
             FROM S
           )
           INSERT INTO dbo.factories(factory_code, factory_name)
