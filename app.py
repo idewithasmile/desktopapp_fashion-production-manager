@@ -235,7 +235,7 @@ class MainWindow(QMainWindow):
 
     def _on_data_changed(self, entity: str, action: str, ids: list, fields: dict):
         print("RELOAD:", entity, action, ids, fields)
-        if entity != "products":
+        if entity not in ("products", "materials"):
             return
         for w in (self.tab_products, self.tab_bom, self.tab_inventory):
             if hasattr(w, "reload"):

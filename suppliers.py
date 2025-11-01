@@ -1,11 +1,12 @@
 from __future__ import annotations
 from typing import Optional, List
-from PySide6.QtCore import Qt, Signal, QMimeData
+from PySide6.QtCore import Qt, Signal, QMimeData, QTimer
 from PySide6.QtGui import QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem,
-    QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox, QHeaderView, QAbstractItemView, QLabel,
-    QListWidget, QListWidgetItem, QScrollArea, QStackedLayout, QMenu, QSizePolicy
+    QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox, QHeaderView,
+    QAbstractItemView, QLabel, QListWidget, QListWidgetItem, QScrollArea,
+    QStackedLayout, QMenu, QSizePolicy
 )
 from db import DatabaseManager
 from common import BUS
@@ -20,9 +21,13 @@ class SupplierDialog(QDialog):
 
         self.ed_code = QLineEdit(self); self.ed_name = QLineEdit(self)
         self.ed_phone = QLineEdit(self); self.ed_email = QLineEdit(self); self.ed_addr = QLineEdit(self)
-        lay.addRow("Mã:", self.ed_code); lay.addRow("Tên:", self.ed_name)
+        # Mã tùy chọn, Tên bắt buộc
+        lay.addRow("Mã (tùy chọn):", self.ed_code)
+        lay.addRow("Tên *:", self.ed_name)
         lay.addRow("Điện thoại:", self.ed_phone); lay.addRow("Email:", self.ed_email)
         lay.addRow("Địa chỉ:", self.ed_addr)
+        self.ed_name.setPlaceholderText("Nhập tên nhà cung cấp (bắt buộc)")
+        self.ed_code.setPlaceholderText("Để trống nếu muốn tự sinh từ tên")
 
         if row:
             self.ed_code.setText(str(row.get("supplier_code",""))); self.ed_name.setText(str(row.get("supplier_name","")))
@@ -42,7 +47,7 @@ class SupplierDialog(QDialog):
             "address": self.ed_addr.text().strip() or None,
         }
 
-# ---------------- Widget chính: có 2 chế độ (Danh sách | Bảng vật tư) ----------------
+# ---------------- Widget chính: 2 chế độ (Danh sách | Bảng vật tư) ----------------
 class SuppliersWidget(QWidget):
     def __init__(self, db: DatabaseManager):
         super().__init__()
@@ -53,23 +58,49 @@ class SuppliersWidget(QWidget):
         try: BUS.data_changed.connect(self._on_bus_changed)
         except Exception: pass
 
-    # UI
+    # --- supplier code helpers ---
+    def _slug_supplier_code(self, name: str, maxlen: int = 32) -> str:
+        import unicodedata, re
+        s = unicodedata.normalize("NFKD", (name or "").strip())
+        s = "".join(ch for ch in s if not unicodedata.combining(ch))  # bỏ dấu
+        s = s.upper()
+        s = re.sub(r"[^\w]+", "_", s, flags=re.ASCII)
+        s = re.sub(r"_+", "_", s).strip("_")
+        return (s or "NCC")[:maxlen]
+
+    def _unique_supplier_code(self, base: str) -> str:
+        code = base or "NCC"
+        i = 1
+        while self.db.query("SELECT 1 FROM dbo.suppliers WHERE UPPER(supplier_code)=UPPER(?)", [code]):
+            suf = f"_{i:02d}"
+            code = (base[:32-len(suf)]).rstrip("_") + suf
+            i += 1
+            if i > 99: break
+        return code
+
     def _build_ui(self):
         root = QVBoxLayout(self)
 
-        # toolbar
         top = QHBoxLayout()
-        self.btn_add = QPushButton("Thêm"); self.btn_edit = QPushButton("Sửa"); self.btn_del = QPushButton("Xóa"); self.btn_reload = QPushButton("Làm mới")
+        # trái: ô tìm kiếm
+        self.ed_search = QLineEdit(self)
+        self.ed_search.setPlaceholderText("Tìm NCC: mã, tên, điện thoại, email, địa chỉ…")
+        top.addWidget(self.ed_search, 1)
+
+        # phải: các nút
+        self.btn_add = QPushButton("Thêm nhà cung cấp")
         self.btn_toggle = QPushButton("Chế độ bảng vật tư")
-        for b in (self.btn_add, self.btn_edit, self.btn_del, self.btn_reload, self.btn_toggle): top.addWidget(b)
         top.addStretch(1)
+        for b in (self.btn_add, self.btn_toggle):
+            top.addWidget(b)
+
         root.addLayout(top)
 
         # stack
         self.stack = QStackedLayout()
         root.addLayout(self.stack, 1)
 
-        # page 0: list/table
+        # page 0: list
         self.page_list = QWidget(self); lay_list = QVBoxLayout(self.page_list)
         self.tbl = QTableWidget(0, 5, self.page_list)
         self.tbl.setHorizontalHeaderLabels(["ID","Mã","Tên","Điện thoại","Email/Địa chỉ"])
@@ -80,18 +111,33 @@ class SuppliersWidget(QWidget):
         self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tbl.customContextMenuRequested.connect(self._context_menu)
         lay_list.addWidget(self.tbl, 1)
+        # không wrap để hàng không cao bất thường
+        self.tbl.setWordWrap(False)
+        try:
+            self.tbl.setTextElideMode(Qt.ElideRight)
+        except Exception:
+            pass
+        # auto-shrink khi dữ liệu thay đổi
+        if self.tbl.model() is not None:
+            self.tbl.model().rowsInserted.connect(lambda *_: QTimer.singleShot(0, self._auto_shrink_rows))
+            self.tbl.model().rowsRemoved.connect(lambda *_: QTimer.singleShot(0, self._auto_shrink_rows))
+            self.tbl.model().dataChanged.connect(lambda *_: QTimer.singleShot(0, self._auto_shrink_rows))
         self.stack.addWidget(self.page_list)
 
         # page 1: board
         self.page_board = SupplierMaterialsBoard(self.db)
         self.stack.addWidget(self.page_board)
 
-        # events
+        # events (Edit/Delete removed; actions via context menu remain)
         self.btn_add.clicked.connect(self._add)
-        self.btn_edit.clicked.connect(self._edit)
-        self.btn_del.clicked.connect(self._del)
-        self.btn_reload.clicked.connect(self._reload_current)
-        self.btn_toggle.clicked.connect(self._toggle_mode)
+        # tùy bản: nếu đã có _toggle_mode thì gắn, không thì bỏ qua
+        try:
+            self.btn_toggle.clicked.connect(self._toggle_mode)
+        except Exception:
+            pass
+
+        # áp dụng lọc khi gõ
+        self.ed_search.textChanged.connect(self._apply_filter)
 
     # data
     def _load(self):
@@ -105,6 +151,16 @@ class SuppliersWidget(QWidget):
             self.tbl.setItem(ridx, 3, QTableWidgetItem(str(r.get("phone","") or "")))
             self.tbl.setItem(ridx, 4, QTableWidgetItem(self._fmt_contact(r)))
         self.tbl.resizeRowsToContents()
+        # Áp dụng filter (nếu có) ngay sau khi nạp dữ liệu
+        try:
+            self._apply_filter()
+            # ensure rows are resized after filtering
+            try:
+                self._auto_shrink_rows()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     @staticmethod
     def _fmt_contact(r: dict) -> str:
@@ -126,9 +182,10 @@ class SuppliersWidget(QWidget):
         dlg = SupplierDialog(self.db)
         if dlg.exec() != QDialog.Accepted: return
         d = dlg.get_data()
-        if not d["code"] or not d["name"]:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã và Tên là bắt buộc"); return
-        self.db.supplier_upsert(None, d["code"], d["name"], d["phone"], d["email"], d["address"])
+        if not d["name"]:
+            QMessageBox.warning(self, "Thiếu dữ liệu", "Tên là bắt buộc"); return
+        code = d["code"].strip() if d["code"] else self._unique_supplier_code(self._slug_supplier_code(d["name"]))
+        self.db.supplier_upsert(None, code, d["name"], d["phone"], d["email"], d["address"])
         self._reload_current()
 
     def _edit(self):
@@ -138,7 +195,11 @@ class SuppliersWidget(QWidget):
         dlg = SupplierDialog(self.db, row)
         if dlg.exec() != QDialog.Accepted: return
         d = dlg.get_data()
-        self.db.supplier_upsert(sid, d["code"], d["name"], d["phone"], d["email"], d["address"])
+        # nếu mã bỏ trống thì giữ nguyên mã cũ
+        code = d["code"].strip() if d["code"] else row.get("supplier_code")
+        if not d["name"]:
+            QMessageBox.warning(self, "Thiếu dữ liệu", "Tên là bắt buộc"); return
+        self.db.supplier_upsert(sid, code, d["name"], d["phone"], d["email"], d["address"])
         self._reload_current()
 
     def _del(self):
@@ -156,7 +217,7 @@ class SuppliersWidget(QWidget):
                     "supplier_code": self.tbl.item(i,1).text(),
                     "supplier_name": self.tbl.item(i,2).text(),
                     "phone": self.tbl.item(i,3).text() or None,
-                    "email": None if " · " not in self.tbl.item(i,4).text() and "@" not in self.tbl.item(i,4).text() else self.tbl.item(i,4).text().split(" · ")[0],
+                    "email": None,
                     "address": None
                 }
         return {}
@@ -180,7 +241,7 @@ class SuppliersWidget(QWidget):
         else:
             self.page_board.reload_all()
 
-    def _on_bus_changed(self, *args, **kwargs):
+    def _on_bus_changed(self, *_):
         self._reload_current()
 
     # context menu
@@ -193,6 +254,26 @@ class SuppliersWidget(QWidget):
             self._edit()
         elif act == a_delete:
             self._del()
+
+    def _apply_filter(self):
+        q = (self.ed_search.text() if hasattr(self, "ed_search") else "").strip().lower()
+        terms = q.split()
+        for i in range(self.tbl.rowCount()):
+            code = self.tbl.item(i,1).text() if self.tbl.item(i,1) else ""
+            name = self.tbl.item(i,2).text() if self.tbl.item(i,2) else ""
+            phone = self.tbl.item(i,3).text() if self.tbl.item(i,3) else ""
+            other = self.tbl.item(i,4).text() if self.tbl.item(i,4) else ""
+            hay = f"{code} {name} {phone} {other}".lower()
+            show = all(t in hay for t in terms)
+            self.tbl.setRowHidden(i, not show)
+        self._auto_shrink_rows()
+
+    def _auto_shrink_rows(self):
+        # Resize rows to contents so filtering immediately reflects compact rows
+        try:
+            self.tbl.resizeRowsToContents()
+        except Exception:
+            pass
 
 
 # ---------------- Bảng kéo-thả vật tư theo NCC ----------------
@@ -221,7 +302,7 @@ class MaterialList(QListWidget):
             border: 1px solid #dfe1e6;
             border-radius: 3px;
             padding: 8px 12px;
-            margin: 4px 6px;
+            margin: 2px 0px;
         }
         QListWidget::item:hover    { background: #f4f5f7; border-color: #c1c7d0; }
         QListWidget::item:selected { background: #deebff; border-color: #4c9aff; color: #172b4d; }
@@ -258,7 +339,8 @@ class MaterialList(QListWidget):
 class SupplierSection(QWidget):
     changed = Signal()  # ask board to refresh
 
-    def __init__(self, db: DatabaseManager, supplier: dict):
+    def __init__(self, db: DatabaseManager, supplier: dict, board):
+        self.board = board
         super().__init__()
         self.db = db
         self.supplier = supplier  # dict with id, supplier_code, supplier_name
@@ -294,13 +376,38 @@ class SupplierSection(QWidget):
         self.lbl = QLabel(f"{self.supplier['supplier_code']} · {self.supplier['supplier_name']}")
         hdr.addWidget(self.lbl); hdr.addStretch(1)
 
-        # List vật tư với drag & drop
+        lay.addWidget(hdrw)
+        # List vật tư với drag & drop, auto-fit như backlog.py
         self.lst = MaterialList(self.supplier['id'])
         self.lst.moved_into.connect(self._moved_into)
-
-        lay.addWidget(hdrw)
+        # context menu for materials in this supplier section
+        self.lst.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lst.customContextMenuRequested.connect(
+            lambda pos, lst=self.lst: self.board._show_material_ctx(lst, pos, supplier_id=self.supplier['id'])
+        )
+        self.lst.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lst.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.lst.model().rowsInserted.connect(lambda *_: self._fit_list_height())
+        self.lst.model().rowsRemoved.connect(lambda *_: self._fit_list_height())
         lay.addWidget(self.lst)
         self.reload()
+
+    def _refresh_title(self):
+        self.lbl.setText(f"{self.supplier['supplier_code']} — {self.supplier['supplier_name']}  ({self.lst.count()} vật tư)")
+
+    def _fit_list_height(self):
+        rows = self.lst.count()
+        if rows <= 0:
+            self.lst.setMinimumHeight(80); self.lst.setMaximumHeight(80); return
+        rh = self.lst.sizeHintForRow(0) or (self.lst.fontMetrics().height() + 18)
+        sp = self.lst.spacing()
+        m = self.lst.contentsMargins().top() + self.lst.contentsMargins().bottom()
+        frame = self.lst.frameWidth() * 2
+        h = rows * rh + max(rows - 1, 0) * sp + m + frame + 2
+        h = max(80, h)
+        self.lst.setMinimumHeight(h)
+        self.lst.setMaximumHeight(h)
 
     def reload(self):
         self.lst.clear()
@@ -314,7 +421,8 @@ class SupplierSection(QWidget):
             it = QListWidgetItem(f"{r['material_code']} — {r['material_name']}")
             it.setData(Qt.UserRole, int(r['id']))
             self.lst.addItem(it)
-        self.lbl.setText(f"{self.supplier['supplier_code']} · {self.supplier['supplier_name']}  ({self.lst.count()})")
+        self._refresh_title()
+        self._fit_list_height()
 
     def _moved_into(self, target_supplier_id_or_minus1: int, material_ids: List[int]):
         self.changed.emit()
@@ -326,6 +434,8 @@ class SupplierMaterialsBoard(QWidget):
         self.db = db
         self.sections: List[SupplierSection] = []
         self._ui()
+        # guard to prevent creating multiple add-material dialogs during reloads
+        self._adding_material = False
 
     @staticmethod
     def has_col(db: DatabaseManager, table: str, col: str) -> bool:
@@ -345,9 +455,7 @@ class SupplierMaterialsBoard(QWidget):
         root = QVBoxLayout(self)
         bar = QHBoxLayout()
         bar.addWidget(QLabel("Kéo thả vải chính theo nhà cung cấp"))
-        self.btn_refresh = QPushButton("Làm mới")
-        self.btn_refresh.clicked.connect(self.reload_all)
-        bar.addStretch(1); bar.addWidget(self.btn_refresh)
+        bar.addStretch(1)
         root.addLayout(bar)
 
         body = QHBoxLayout()
@@ -363,9 +471,26 @@ class SupplierMaterialsBoard(QWidget):
         self.lbl_backlog.setObjectName("BacklogHeader")
         box_lay.addWidget(self.lbl_backlog)
 
+        # Backlog action buttons
+        self.btn_add_material = QPushButton("+ Thêm vật tư")
+        self.btn_add_material.clicked.connect(self._create_material_in_backlog)
+        box_lay.addWidget(self.btn_add_material)
+        self.btn_new_supplier = QPushButton("Tạo nhà cung cấp từ lựa chọn")
+        self.btn_new_supplier.setVisible(False)
+        self.btn_new_supplier.clicked.connect(self._create_supplier_from_selection)
+        box_lay.addWidget(self.btn_new_supplier)
+
         self.lst_backlog = MaterialList(None)
+        self.lst_backlog.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.lst_backlog.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.lst_backlog.moved_into.connect(self._backlog_drop)
+        # Hiện nút "Tạo nhà cung cấp..." khi có chọn item
+        self.lst_backlog.selectionModel().selectionChanged.connect(self._on_backlog_selection)
+        # context menu for backlog list
+        self.lst_backlog.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lst_backlog.customContextMenuRequested.connect(
+            lambda pos: self._show_material_ctx(self.lst_backlog, pos, supplier_id=None)
+        )
 
         # scroll riêng cho backlog
         self.backlog_scroll = QScrollArea(self)
@@ -381,9 +506,11 @@ class SupplierMaterialsBoard(QWidget):
         body.addLayout(left_wrap, 4)
 
         # Right: scrollable suppliers
-        self.scroll = QScrollArea(self); self.scroll.setWidgetResizable(True)
+        self.scroll = QScrollArea(self); self.scroll.setWidgetResizable(True); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.scroll_body = QWidget(self.scroll)
+        self.scroll_body.setObjectName("ScrollBody")
+        self.scroll_body.setStyleSheet("#ScrollBody { background: #fafbfc; }")
         self.scroll_lay = QVBoxLayout(self.scroll_body); self.scroll_lay.setAlignment(Qt.AlignTop)
         self.scroll.setWidget(self.scroll_body)
         body.addWidget(self.scroll, 8)
@@ -450,8 +577,151 @@ class SupplierMaterialsBoard(QWidget):
         self.sections = []
         sups = self.db.list_suppliers()
         for s in sups:
-            sec = SupplierSection(self.db, s)
+            sec = SupplierSection(self.db, s, self)
             sec.lst.moved_into.connect(self._assign_supplier)
+            sec.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             self.sections.append(sec)
             self.scroll_lay.addWidget(sec)
         self.scroll_lay.addStretch(1)
+
+    def _on_backlog_selection(self, *_):
+        sel = self.lst_backlog.selectedItems()
+        self.btn_new_supplier.setVisible(bool(sel))
+
+    def _selected_material_ids_from_list(self, lst: QListWidget) -> list[int]:
+        return [int(it.data(Qt.UserRole)) for it in lst.selectedItems() if it.data(Qt.UserRole) is not None]
+
+    def _show_material_ctx(self, lst: QListWidget, pos, supplier_id: int | None):
+        ids = self._selected_material_ids_from_list(lst)
+        if not ids:
+            return
+        m = QMenu(self)
+        a_del = m.addAction("Xóa vật tư đã chọn")
+        a_unassign = None
+        if supplier_id is not None:
+            a_unassign = m.addAction("Bỏ gán khỏi nhà cung cấp")
+        act = m.exec(lst.viewport().mapToGlobal(pos))
+        if act == a_del:
+            self._delete_materials(ids)
+        elif supplier_id is not None and act == a_unassign:
+            self._assign_supplier(None, ids)
+
+    def _delete_materials(self, ids: list[int]):
+        if QMessageBox.question(self, "Xóa vật tư",
+                                f"Xóa {len(ids)} vật tư đã chọn? Hành động có thể thất bại nếu đang được tham chiếu.") != QMessageBox.Yes:
+            return
+        ok = []
+        err = []
+        for mid in ids:
+            try:
+                self.db.execute("DELETE FROM dbo.materials WHERE id=?", [int(mid)])
+                ok.append(mid)
+            except Exception as e:
+                err.append((mid, str(e)))
+        if ok:
+            try:
+                BUS.data_changed.emit("materials", "delete", ok, {})
+            except Exception:
+                pass
+        if err:
+            QMessageBox.warning(self, "Không xóa được",
+                                "Một số vật tư không xóa được do ràng buộc.\n" +
+                                "\n".join(f"id {m}: {msg}" for m, msg in err[:5]))
+        self.reload_all()
+
+    def _slug_code(self, name: str, maxlen: int = 64) -> str:
+        # Giữ nguyên dấu tiếng Việt, chỉ thay khoảng trắng -> '_' và bỏ ký tự không phải chữ/số/_
+        import re
+        s = (name or "").strip().upper()
+        s = re.sub(r"\s+", "_", s)
+        s = re.sub(r"[^\w_]+", "", s)  # \w hỗ trợ Unicode -> giữ dấu
+        s = re.sub(r"_+", "_", s).strip("_")
+        return (s or "ITEM")[:maxlen]
+
+    def _unique_material_code(self, base: str) -> str:
+        code = base or "ITEM"
+        i = 1
+        while self.db.query("SELECT 1 AS x FROM dbo.materials WHERE UPPER(material_code)=UPPER(?)", [code]):
+            suf = f"_{i:02d}"
+            code = (base[:64-len(suf)]).rstrip("_") + suf
+            i += 1
+            if i > 99: break
+        return code
+
+    def _create_material_in_backlog(self):
+        if getattr(self, "_adding_material", False):
+            return
+        self._adding_material = True
+        try:
+            dlg = QDialog(self); dlg.setWindowTitle("Thêm vật tư")
+            from PySide6.QtWidgets import QFormLayout, QLineEdit, QDialogButtonBox
+            lay = QFormLayout(dlg)
+            ed_name = QLineEdit(dlg); ed_code = QLineEdit(dlg)
+            lay.addRow("Tên vật tư:", ed_name); lay.addRow("Mã vật tư (tùy chọn):", ed_code)
+            btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+            lay.addRow(btns)
+            btns.accepted.connect(dlg.accept); btns.rejected.connect(dlg.reject)
+            if dlg.exec() != QDialog.Accepted:
+                return
+
+            name = ed_name.text().strip()
+            code = ed_code.text().strip()
+            if not name:
+                QMessageBox.warning(self, "Thiếu dữ liệu", "Tên vật tư bắt buộc"); return
+
+            if not code:
+                code = self._slug_code(name)
+            code = self._unique_material_code(code)
+
+            row = self.db.query(
+                "INSERT INTO dbo.materials(material_code, material_name, default_supplier_id) "
+                "OUTPUT inserted.id AS id VALUES(?,?,NULL)",
+                [code, name]
+            )
+            if not row:
+                raise RuntimeError("Không tạo được vật tư")
+
+            mid = int(row[0]["id"])
+            try:
+                # chỉ phát 1 tín hiệu, tránh vòng lặp reload nhiều lần
+                BUS.data_changed.emit("materials", "create", [mid], {"code": code})
+            except Exception:
+                pass
+
+            # reload nhẹ sau khi dialog đóng hẳn
+            QTimer.singleShot(0, self.reload_all)
+        finally:
+            self._adding_material = False
+
+    def _create_supplier_from_selection(self):
+        # Lấy danh sách vật tư đang chọn ở backlog
+        items = self.lst_backlog.selectedItems()
+        if not items:
+            QMessageBox.information(self, "Chưa chọn", "Chọn ít nhất 1 vật tư ở Backlog"); return
+        mat_ids = [int(it.data(Qt.UserRole)) for it in items if it.data(Qt.UserRole) is not None]
+
+        # Dùng dialog NCC sẵn có
+        dlg = SupplierDialog(self.db)
+        if dlg.exec() != QDialog.Accepted: return
+        d = dlg.get_data()
+        if not d["code"] or not d["name"]:
+            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã và Tên NCC là bắt buộc"); return
+
+        try:
+            # Tạo NCC mới
+            self.db.supplier_upsert(None, d["code"], d["name"], d["phone"], d["email"], d["address"])
+            # Lấy id NCC vừa tạo
+            sup = self.db.query("SELECT TOP 1 id FROM dbo.suppliers WHERE supplier_code=?", [d["code"]])
+            if not sup: raise RuntimeError("Không lấy được ID nhà cung cấp m��i")
+            sid = int(sup[0]["id"])
+
+            # Gán các vật tư được chọn sang NCC mới
+            for mid in mat_ids:
+                self.db.execute("UPDATE dbo.materials SET default_supplier_id=? WHERE id= ?", [sid, int(mid)])
+
+            try: BUS.data_changed.emit("materials", "assign_supplier", mat_ids, {"supplier_id": sid})
+            except Exception: pass
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", str(e)); return
+
+        self.reload_all()
