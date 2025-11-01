@@ -5,7 +5,7 @@ from PySide6.QtGui import QDrag, QPainter, QPixmap, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem,
     QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QMessageBox, QHeaderView, QAbstractItemView, QLabel,
-    QListWidget, QListWidgetItem, QScrollArea, QStackedLayout, QMenu
+    QListWidget, QListWidgetItem, QScrollArea, QStackedLayout, QMenu, QSizePolicy
 )
 from db import DatabaseManager
 from common import BUS
@@ -353,12 +353,32 @@ class SupplierMaterialsBoard(QWidget):
         body = QHBoxLayout()
 
         # Left: backlog (materials without default supplier)
-        left = QVBoxLayout()
-        self.lbl_backlog = QLabel("Chưa gán NCC")
+        # Left: backlog (materials without default supplier) — hiển thị toàn bộ trong scroll riêng
+        left_wrap = QVBoxLayout()
+        # khung viền giống SupplierSection
+        self.backlog_box = QWidget(self); self.backlog_box.setObjectName("BacklogSection")
+        box_lay = QVBoxLayout(self.backlog_box); box_lay.setContentsMargins(8,8,8,8); box_lay.setSpacing(6)
+
+        self.lbl_backlog = QLabel("Vật tư chưa gán NCC")
+        self.lbl_backlog.setObjectName("BacklogHeader")
+        box_lay.addWidget(self.lbl_backlog)
+
         self.lst_backlog = MaterialList(None)
+        self.lst_backlog.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.lst_backlog.moved_into.connect(self._backlog_drop)
-        left.addWidget(self.lbl_backlog); left.addWidget(self.lst_backlog)
-        body.addLayout(left, 4)
+
+        # scroll riêng cho backlog
+        self.backlog_scroll = QScrollArea(self)
+        self.backlog_scroll.setWidgetResizable(True)
+        self.backlog_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        _backlog_body = QWidget(self.backlog_scroll)
+        _backlog_lay = QVBoxLayout(_backlog_body); _backlog_lay.setContentsMargins(0,0,0,0); _backlog_lay.setSpacing(0)
+        _backlog_lay.addWidget(self.lst_backlog)
+        self.backlog_scroll.setWidget(_backlog_body)
+
+        box_lay.addWidget(self.backlog_scroll)
+        left_wrap.addWidget(self.backlog_box)
+        body.addLayout(left_wrap, 4)
 
         # Right: scrollable suppliers
         self.scroll = QScrollArea(self); self.scroll.setWidgetResizable(True)
@@ -369,6 +389,24 @@ class SupplierMaterialsBoard(QWidget):
         body.addWidget(self.scroll, 8)
 
         root.addLayout(body)
+
+        # style viền cho backlog box (đồng bộ dark/light)
+        pal = self.palette(); is_dark = pal.color(QPalette.Window).value() < 128
+        border = "#3a3f45" if is_dark else "#d0d7de"
+        text = "#e6e6e6" if is_dark else "#222"
+        self.backlog_box.setStyleSheet(f"""
+        #BacklogSection {{
+            background: transparent;
+            border: 1px solid {border};
+            border-radius: 10px;
+            padding: 4px;
+        }}
+        #BacklogHeader {{
+            font-weight: 600;
+            color: {text};
+            padding: 2px 4px;
+        }}
+        """)
 
     def _update_backlog_title(self):
         self.lbl_backlog.setText(f"Vật tư chưa gán NCC  ({self.lst_backlog.count()})")
