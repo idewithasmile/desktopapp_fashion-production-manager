@@ -422,3 +422,9 @@ GO
 /* 3) Quyền */
 GRANT SELECT ON dbo.v_product_bom_lines TO app_executor;
 GO
+
+
+USE FashionDB;
+GO
+GRANT EXECUTE ON dbo.sp_bom_upsert      TO app_executor;
+GRANT SELECT  ON dbo.v_product_bom_lines TO app_executor;
