@@ -1,9 +1,11 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton, QTableWidget, QTableWidgetItem,
     QMessageBox, QInputDialog, QAbstractItemView, QLineEdit, QStyledItemDelegate, QDoubleSpinBox, QSplitter, QHeaderView, QListWidget, QListWidgetItem, QSizePolicy
+    , QCheckBox
 )
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QDoubleValidator
 from PySide6.QtCore import Qt, QStringListModel, QTimer
+import traceback
 from db import DatabaseManager
 from common import PREFS, BUS
 
@@ -92,6 +94,8 @@ class BOMWidget(QWidget):
         self._edit_mode = False
         self._edit_version = None
         self._ui(); self._load_products(); self._load_material_cache()
+        # index of 'main fabric' column
+        self._COL_MAIN = 6  # cột “Vải chính”
         PREFS.changed.connect(self._on_prefs_changed)
 
     def _ui(self):
@@ -374,6 +378,23 @@ class BOMWidget(QWidget):
         self.tbl.setItem(i, 6, chk)
         self._paint_row(i, is_main)
 
+    def _ensure_primary_fabric_before_save(self):
+        rows = self.tbl.rowCount()
+        if rows != 1:
+            return
+        r, c = 0, self._COL_MAIN
+        w = self.tbl.cellWidget(r, c)
+        if isinstance(w, QCheckBox):
+            was = w.blockSignals(True)
+            w.setChecked(True)
+            w.blockSignals(was)
+        else:
+            it = self.tbl.item(r, c)
+            if it is None:
+                it = QTableWidgetItem()
+                self.tbl.setItem(r, c, it)
+            it.setCheckState(Qt.Checked)
+
     def _paint_row(self, i, main):
         col = QColor("#e3f2fd") if main else QColor("white")
         for c in range(self.tbl.columnCount()):
@@ -458,42 +479,73 @@ class BOMWidget(QWidget):
         QMessageBox.information(self, "BOM mới", f"Đã sao chép. Sẽ lưu v{self._edit_version}.")
 
     def _save_bom(self):
-        code = self._current_product_code()
-        if not code: return
-        n = self.tbl.rowCount()
-        if n == 0:
-            QMessageBox.information(self, "Thông báo", "BOM trống."); return
-
-        lines = []; main_count = 0; seen = set()
+        # re-entrancy guard
+        if getattr(self, "_saving", False):
+            return
+        self._saving = True
         try:
-            for r in range(n):
-                cell = self.tbl.item(r, 0)
-                mat = cell.text().strip() if cell else ""
-                if not mat: continue
-                if mat in seen: raise ValueError(f"Trùng NVL '{mat}'")
-                seen.add(mat)
-                per = float((self.tbl.item(r, 4).text() if self.tbl.item(r,4) else "0") or "0")
-                wast = float((self.tbl.item(r, 5).text() if self.tbl.item(r,5) else "0") or "0")
-                main = (self.tbl.item(r, 6).checkState() == Qt.Checked) if self.tbl.item(r,6) else False
-                main_count += 1 if main else 0
-                lines.append({"material_code": mat, "per_unit_qty": per, "wastage_pct": wast, "is_main_fabric": main})
-            if main_count != 1:
-                raise ValueError("Phải chọn đúng 1 dòng vải chính")
-        except Exception as e:
-            QMessageBox.critical(self, "Dữ liệu không hợp lệ", str(e)); return
-
-        try:
-            self.db.bom_upsert(code, self._edit_version or 0, None, None, lines)
-            QMessageBox.information(self, "Thành công", "Đã lưu BOM")
+            # ensure primary fabric if only one row
             try:
-                pid = self.db.product_id_by_code(code)
-                if pid is not None:
-                    BUS.data_changed.emit("products", "bom_updated", [int(pid)], {})
+                self._ensure_primary_fabric_before_save()
             except Exception:
                 pass
-            self._load_bom(code)
+
+            code = self._current_product_code()
+            if not code:
+                return
+            n = self.tbl.rowCount()
+            if n == 0:
+                QMessageBox.information(self, "Thông báo", "BOM trống."); return
+
+            lines = []; main_count = 0; seen = set()
+            try:
+                for r in range(n):
+                    cell = self.tbl.item(r, 0)
+                    mat = cell.text().strip() if cell else ""
+                    if not mat: continue
+                    if mat in seen: raise ValueError(f"Trùng NVL '{mat}'")
+                    seen.add(mat)
+                    per = float((self.tbl.item(r, 4).text() if self.tbl.item(r,4) else "0") or "0")
+                    wast = float((self.tbl.item(r, 5).text() if self.tbl.item(r,5) else "0") or "0")
+                    # lấy is_main từ widget checkbox nếu có, ngược lại từ QTableWidgetItem
+                    is_main = False
+                    try:
+                        w = self.tbl.cellWidget(r, self._COL_MAIN)
+                        if isinstance(w, QCheckBox):
+                            is_main = w.isChecked()
+                        else:
+                            it = self.tbl.item(r, self._COL_MAIN)
+                            if it:
+                                is_main = (it.checkState() == Qt.Checked)
+                    except Exception:
+                        is_main = False
+                    main = bool(is_main)
+                    main_count += 1 if main else 0
+                    lines.append({"material_code": mat, "per_unit_qty": per, "wastage_pct": wast, "is_main_fabric": main})
+                if main_count != 1:
+                    raise ValueError("Phải chọn đúng 1 dòng vải chính")
+            except Exception as e:
+                QMessageBox.critical(self, "Dữ liệu không hợp lệ", str(e)); return
+
+            try:
+                self.db.bom_upsert(code, self._edit_version or 0, None, None, lines)
+                QMessageBox.information(self, "Thành công", "Đã lưu BOM")
+                try:
+                    pid = self.db.product_id_by_code(code)
+                    if pid is not None:
+                        BUS.data_changed.emit("products", "bom_updated", [int(pid)], {})
+                except Exception:
+                    pass
+                # update UI (do not close app)
+                self.reload()
+            except Exception as e:
+                # rethrow to outer handler
+                raise
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi", str(e))
+            traceback.print_exc()
+            QMessageBox.critical(self, "Lỗi khi lưu BOM", str(e))
+        finally:
+            self._saving = False
 
     def _update_summary_header(self):
         sl = int(self.spn_qty.value()) if hasattr(self, "spn_qty") else 0
