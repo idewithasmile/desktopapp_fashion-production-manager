@@ -40,13 +40,18 @@ class ProductCard(QFrame):
         self.lbl_code = QLabel(f"<b>{self.product.product_code}</b>")
         self.lbl_name = QLabel(self.product.product_name); self.lbl_name.setWordWrap(True)
         self.info.addWidget(self.lbl_code)
+        self.lbl_code.setToolTip(self.product.product_code)
         self.info.addWidget(self.lbl_name)
+        self.lbl_name.setToolTip(self.product.product_name)
         self.lbl_coll = QLabel(f"\U0001F4C1 {self.product.collection_code}") if self.product.collection_code else None
         self.lbl_mf = QLabel(f"\U0001F9F5 {self.product.main_fabric}") if self.product.main_fabric else None
         self.lbl_fs = QLabel(f"\U0001FFED {self.product.fabric_supplier}") if self.product.fabric_supplier else None
         self.lbl_fx = QLabel(f"\U0001F3D7\uFE0F {self.product.factory_name}") if self.product.factory_name else None
         for w in [self.lbl_coll, self.lbl_mf, self.lbl_fs, self.lbl_fx]:
-            if w: self.info.addWidget(w)
+            if w: 
+                self.info.addWidget(w)
+        for w in [self.lbl_coll, self.lbl_mf, self.lbl_fs, self.lbl_fx]:
+            if w: w.setToolTip(w.text())
         self.lay.addLayout(self.info)
         self.pb = QProgressBar(); self.lay.addWidget(self.pb)
         if self.product.image_data:
@@ -55,9 +60,9 @@ class ProductCard(QFrame):
                 self.img._orig_pm = pm
                 self._apply_card_image(pm)
             else:
-                self.img.setText("No Image")
+                self.img.hide()
         else:
-            self.img.setText("No Image")
+            self.img.hide()
         self.pb.setValue(int(self.product.progress_pct or 0))
 
     def set_progress(self, percent: int):
@@ -72,6 +77,7 @@ class ProductCard(QFrame):
             spm = pm.scaledToHeight(h, Qt.SmoothTransformation)
             self.img.setPixmap(spm)
             self.img.setFixedHeight(spm.height())
+            self.img.show()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:

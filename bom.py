@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QMessageBox, QInputDialog, QAbstractItemView, QLineEdit, QStyledItemDelegate, QDoubleSpinBox, QSplitter
+    QMessageBox, QInputDialog, QAbstractItemView, QLineEdit, QStyledItemDelegate, QDoubleSpinBox, QSplitter, QHeaderView, QListWidget, QListWidgetItem, QSizePolicy
 )
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QDoubleValidator
 from PySide6.QtCore import Qt, QStringListModel, QTimer
@@ -96,12 +96,17 @@ class BOMWidget(QWidget):
 
     def _ui(self):
         lay = QVBoxLayout(self)
-
+        
         # thanh công cụ
         row = QHBoxLayout()
-        row.addWidget(QLabel("Sản phẩm:"))
-        self.cb = QComboBox(); self.cb.currentTextChanged.connect(self._on_pick_product)
-        row.addWidget(self.cb, 1)
+        # Hiển thị mã + tên sản phẩm hiện tại (thay cho combobox chọn sản phẩm)
+        self.lbl_current_product = QLabel("Sản phẩm: —")
+        self.lbl_current_product.setObjectName("CurrentProduct")
+        self.lbl_current_product.setStyleSheet("#CurrentProduct { font-weight: 600; }")
+        self.lbl_current_product.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_current_product.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        row.insertWidget(0, self.lbl_current_product)
+        
         self.spn_qty = QDoubleSpinBox(); self.spn_qty.setRange(0, 1_000_000_000); self.spn_qty.setDecimals(0)
         self.spn_qty.setValue(int(PREFS.get("demand_qty_default", default=100, typ=int)))
         self.spn_qty.valueChanged.connect(self._update_summary)
@@ -124,7 +129,6 @@ class BOMWidget(QWidget):
         btn_save = QPushButton("Lưu BOM"); btn_save.clicked.connect(self._save_bom)
         row.addWidget(btn_new); row.addWidget(btn_copy); row.addStretch(1)
         row.addWidget(btn_add); row.addWidget(btn_del); row.addWidget(btn_main); row.addWidget(btn_save)
-        lay.addLayout(row)
 
         # shortcuts
         QShortcut(QKeySequence("Ctrl+N"), self, self._start_new_bom)
@@ -136,10 +140,36 @@ class BOMWidget(QWidget):
         self.tbl = QTableWidget(); self.tbl.setColumnCount(len(HEADERS))
         self.tbl.setHorizontalHeaderLabels(HEADERS)
         self.tbl.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
-        self.tbl.horizontalHeader().setStretchLastSection(True)
+        hdr = self.tbl.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(80)
+
+        # Mặc định: stretch (lấp đầy bề ngang còn dư)
+        hdr.setSectionResizeMode(QHeaderView.Stretch)
+
+        # Các cột ngắn tự khít nội dung
+        for idx in (2, 3, 4, 5, 6):
+            hdr.setSectionResizeMode(idx, QHeaderView.ResizeToContents)
+
+        # Không cần scroll ngang nếu còn dư bề ngang
+        self.tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        # Văn bản dài elide, không đội chiều cao
+        self.tbl.setWordWrap(False)
+        try:
+            self.tbl.setTextElideMode(Qt.ElideRight)
+        except Exception:
+            pass
+
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tbl.itemChanged.connect(self._on_tbl_changed)
+
+        # tự co chiều cao hàng khi thêm/xóa/sửa ô
+        if self.tbl.model() is not None:
+            self.tbl.model().rowsInserted.connect(lambda *_: QTimer.singleShot(0, self.tbl.resizeRowsToContents))
+            self.tbl.model().rowsRemoved.connect(lambda *_: QTimer.singleShot(0, self.tbl.resizeRowsToContents))
+            self.tbl.model().dataChanged.connect(lambda *_: QTimer.singleShot(0, self.tbl.resizeRowsToContents))
 
         # dữ liệu NVL cho combobox mã
         mats = self.db.list_materials()  # SELECT id, material_code, material_name ...
@@ -175,10 +205,27 @@ class BOMWidget(QWidget):
         sp.addWidget(self.tbl_summary)  # dưới: Tổng hợp nhu cầu
         sp.setStretchFactor(0, 3)
         sp.setStretchFactor(1, 2)
-        lay.addWidget(sp)
-        
-        # Đặt tỷ lệ splitter theo chiều cao
-        QTimer.singleShot(0, lambda: sp.setSizes([int(self.height()*0.62), int(self.height()*0.38)]))
+
+        # --- cột trái: danh sách sản phẩm ---
+        left = QWidget(); llay = QVBoxLayout(left); llay.setContentsMargins(0,0,0,0)
+        llay.addWidget(QLabel("Sản phẩm"))
+        self.lst_products = QListWidget()
+        self.lst_products.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.lst_products.itemSelectionChanged.connect(self._on_pick_product_list)
+        llay.addWidget(self.lst_products, 1)
+
+        # --- cột phải: toolbar + BOM ---
+        right = QWidget(); rlay = QVBoxLayout(right); rlay.setContentsMargins(0,0,0,0)
+        rlay.addLayout(row)         # thanh công cụ hiện có (số lượng, dư %, nút…)
+        rlay.addWidget(sp, 1)       # splitter dọc: bảng BOM + tổng hợp
+
+        # --- splitter ngang ---
+        hsplit = QSplitter(Qt.Horizontal)
+        hsplit.addWidget(left); hsplit.addWidget(right)
+        hsplit.setStretchFactor(0, 1)
+        hsplit.setStretchFactor(1, 3)
+        lay.addWidget(hsplit)
+        QTimer.singleShot(0, lambda: hsplit.setSizes([int(self.width()*0.30), int(self.width()*0.70)]))
 
     def _ctx(self, pos):
         from PySide6.QtWidgets import QMenu, QInputDialog
@@ -192,12 +239,23 @@ class BOMWidget(QWidget):
 
     # ===== data loaders
     def _load_products(self):
-        self.cb.clear()
+        # populate left product list and keep a map code->name
+        if hasattr(self, 'lst_products'):
+            self.lst_products.clear()
+        self._product_name_by_code = {}
         rows = self.db.query("SELECT product_code, product_name FROM dbo.products ORDER BY product_code")
         for r in rows:
-            self.cb.addItem(f"{r['product_code']} - {r['product_name']}", r['product_code'])
-        if self.cb.count() > 0:
-            self.cb.setCurrentIndex(0); self._on_pick_product()
+            text = f"{r['product_code']} - {r['product_name']}"
+            if hasattr(self, 'lst_products'):
+                item = QListWidgetItem(text)
+                item.setData(Qt.UserRole, r['product_code'])
+                self.lst_products.addItem(item)
+            # store name mapping
+            self._product_name_by_code[r['product_code']] = r['product_name']
+        # select first product if any
+        if hasattr(self, 'lst_products') and self.lst_products.count() > 0:
+            self.lst_products.setCurrentRow(0)
+            self._on_pick_product_list()
 
     def _load_material_cache(self):
         self._materials.clear(); codes=[]
@@ -207,8 +265,51 @@ class BOMWidget(QWidget):
         if isinstance(dlg, MaterialDelegate):
             dlg.codes = codes; dlg.model = QStringListModel(codes)
 
+    def _current_product_code(self):
+        """Return currently selected product code from left list if present, otherwise None."""
+        try:
+            if hasattr(self, 'lst_products'):
+                sel = self.lst_products.selectedItems()
+                if sel:
+                    it = sel[0]
+                    code = it.data(Qt.UserRole) or (it.text().split(' - ', 1)[0].strip())
+                    return code
+        except Exception:
+            pass
+        return None
+
+    def _on_pick_product_list(self):
+        """Handle selection from the left product list and load BOM for it."""
+        code = self._current_product_code()
+        if not code: return
+        # update right-hand label (code + name)
+        name = self._product_name_by_code.get(code, "") if hasattr(self, "_product_name_by_code") else ""
+        try:
+            self.lbl_current_product.setText(f"Sản phẩm: {code} — {name}")
+            self.lbl_current_product.setToolTip(f"{code} — {name}")
+        except Exception:
+            pass
+        # reuse existing logic to load bom and planned qty
+        self._edit_mode = False; self._edit_version = None
+        self._load_bom(code)
+        try:
+            q = self.db.query("""
+                SELECT TOP 1 w.planned_qty
+                FROM dbo.work_orders w
+                JOIN dbo.products p ON p.id = w.product_id
+                WHERE p.product_code=?
+                ORDER BY w.created_at DESC
+            """, [code])
+            if q and q[0].get("planned_qty") is not None:
+                self.spn_qty.blockSignals(True)
+                self.spn_qty.setValue(float(q[0]["planned_qty"]))
+                self.spn_qty.blockSignals(False)
+        except Exception:
+            pass
+        self._update_summary()
+
     def _on_pick_product(self):
-        code = self.cb.currentData()
+        code = self._current_product_code()
         if not code: return
         self._edit_mode = False; self._edit_version = None
         self._load_bom(code)
@@ -258,6 +359,7 @@ class BOMWidget(QWidget):
             it = QTableWidgetItem(str(text))
             if align_right: it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if not editable: it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+            it.setToolTip(str(text))
             return it
         self.tbl.setItem(i, 0, _item(m_code))
         self.tbl.setItem(i, 1, _item(m_name, editable=False))
@@ -321,7 +423,7 @@ class BOMWidget(QWidget):
 
     # ===== actions
     def _start_new_bom(self):
-        code = self.cb.currentData()
+        code = self._current_product_code()
         if not code: return
         self._edit_mode = True
         self._edit_version = self.db.get_max_bom_version(code) + 1
@@ -329,9 +431,11 @@ class BOMWidget(QWidget):
         QMessageBox.information(self, "BOM mới", f"Sẽ lưu dưới phiên bản v{self._edit_version}.")
 
     def _copy_from_product(self):
-        cur_code = self.cb.currentData()
-        items = [self.cb.itemText(i) for i in range(self.cb.count()) if self.cb.itemData(i) != cur_code]
-        codes = [self.cb.itemData(i) for i in range(self.cb.count()) if self.cb.itemData(i) != cur_code]
+        cur_code = self._current_product_code()
+        # build list of available products from DB (exclude current)
+        rows = self.db.query("SELECT product_code, product_name FROM dbo.products ORDER BY product_code")
+        items = [f"{r['product_code']} - {r['product_name']}" for r in rows if r['product_code'] != cur_code]
+        codes = [r['product_code'] for r in rows if r['product_code'] != cur_code]
         if not items:
             QMessageBox.information(self, "Thông báo", "Không có sản phẩm khác để sao chép."); return
         picked, ok = QInputDialog.getItem(self, "Sao chép BOM", "Chọn sản phẩm nguồn:", items, 0, False)
@@ -354,7 +458,7 @@ class BOMWidget(QWidget):
         QMessageBox.information(self, "BOM mới", f"Đã sao chép. Sẽ lưu v{self._edit_version}.")
 
     def _save_bom(self):
-        code = self.cb.currentData()
+        code = self._current_product_code()
         if not code: return
         n = self.tbl.rowCount()
         if n == 0:
@@ -439,8 +543,8 @@ class BOMWidget(QWidget):
             self.sum.setRowHeight(r, row_h)
 
     def reload(self):
-        # nhớ sản phẩm đang chọn
-        cur_code = self.cb.currentData()
+        # nhớ sản phẩm đang chọn (ưu tiên danh sách trái)
+        cur_code = self._current_product_code()
 
         # lấy danh sách sản phẩm mới nhất
         rows = self.db.query(
@@ -448,20 +552,39 @@ class BOMWidget(QWidget):
         )
         new_codes = [r["product_code"] for r in rows]
 
-        # nạp lại combobox sản phẩm
-        self.cb.blockSignals(True)
-        self.cb.clear()
+        # nạp lại danh sách trái và map tên
+        if hasattr(self, 'lst_products'):
+            self.lst_products.clear()
+        self._product_name_by_code = {}
         for r in rows:
-            self.cb.addItem(f"{r['product_code']} - {r['product_name']}", r["product_code"])
-        self.cb.blockSignals(False)
+            text = f"{r['product_code']} - {r['product_name']}"
+            if hasattr(self, 'lst_products'):
+                it = QListWidgetItem(text)
+                it.setData(Qt.UserRole, r["product_code"])
+                self.lst_products.addItem(it)
+            self._product_name_by_code[r["product_code"]] = r["product_name"]
 
         # khôi phục lựa chọn nếu còn, nếu không thì chọn dòng đầu
         target = cur_code if cur_code in new_codes else (new_codes[0] if new_codes else None)
         if target:
-            idx = self.cb.findData(target)
-            if idx != -1:
-                self.cb.setCurrentIndex(idx)
-                self._load_bom(target)
+            try:
+                if hasattr(self, 'lst_products'):
+                    # find and select the matching item
+                    for i in range(self.lst_products.count()):
+                        it = self.lst_products.item(i)
+                        if it and it.data(Qt.UserRole) == target:
+                            self.lst_products.setCurrentRow(i)
+                            break
+            except Exception:
+                pass
+            # update right-hand label
+            try:
+                name = self._product_name_by_code.get(target, "")
+                self.lbl_current_product.setText(f"Sản phẩm: {target} — {name}")
+                self.lbl_current_product.setToolTip(f"{target} — {name}")
+            except Exception:
+                pass
+            self._load_bom(target)
         else:
             # không có sản phẩm -> xoá bảng
             self.tbl.setRowCount(0)

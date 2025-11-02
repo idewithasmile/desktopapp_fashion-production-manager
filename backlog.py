@@ -313,6 +313,7 @@ class CollectionSection(QWidget):
         for r in rows:
             it = QListWidgetItem(f"{r['product_code']} — {r['product_name']}")
             it.setData(Qt.UserRole, int(r["id"]))
+            it.setToolTip(it.text())
             self.lst.addItem(it)
         self._refresh_title()
         self._fit_list_height()
@@ -565,6 +566,7 @@ class BacklogBoard(QWidget):
         for r in rows:
             it = QListWidgetItem(f"{r['product_code']} — {r['product_name']}")
             it.setData(Qt.UserRole, int(r["id"]))
+            it.setToolTip(it.text())
             self.lst_backlog.addItem(it)
         self._update_backlog_title()
 
