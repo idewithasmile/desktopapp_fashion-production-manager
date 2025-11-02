@@ -1,4 +1,4 @@
-import sys, ctypes, os
+import sys, ctypes, os, traceback
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QLabel, QTabWidget, QMessageBox, QHBoxLayout, QPushButton, QDialog, QDialogButtonBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, QInputDialog, QSizePolicy)
@@ -235,11 +235,14 @@ class MainWindow(QMainWindow):
 
     def _on_data_changed(self, entity: str, action: str, ids: list, fields: dict):
         print("RELOAD:", entity, action, ids, fields)
-        if entity not in ("products", "materials"):
+        if entity not in ("products", "materials", "suppliers"):
             return
         for w in (self.tab_products, self.tab_bom, self.tab_inventory):
-            if hasattr(w, "reload"):
-                QTimer.singleShot(0, w.reload)
+            try:
+                if hasattr(w, "reload"):
+                    QTimer.singleShot(0, w.reload)
+            except Exception as e:
+                print("WARN reload widget failed:", type(w).__name__, e)
 
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
@@ -269,6 +272,11 @@ def _norm_theme(val):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    # Global excepthook to print uncaught exceptions instead of letting the app crash silently
+    def _excepthook(etype, evalue, etb):
+        print("UNCAUGHT:", evalue)
+        traceback.print_exception(etype, evalue, etb)
+    sys.excepthook = _excepthook
     # DPI + app icon
     try:
         if hasattr(Qt, "AA_UseHighDpiPixmaps"):

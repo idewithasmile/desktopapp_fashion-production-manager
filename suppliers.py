@@ -21,13 +21,22 @@ class SupplierDialog(QDialog):
 
         self.ed_code = QLineEdit(self); self.ed_name = QLineEdit(self)
         self.ed_phone = QLineEdit(self); self.ed_email = QLineEdit(self); self.ed_addr = QLineEdit(self)
-        # Mã tùy chọn, Tên bắt buộc
-        lay.addRow("Mã (tùy chọn):", self.ed_code)
+        # Đổi thứ tự: Tên (bắt buộc) lên trên, Mã là tùy chọn
         lay.addRow("Tên *:", self.ed_name)
+        lay.addRow("Mã (tùy chọn):", self.ed_code)
         lay.addRow("Điện thoại:", self.ed_phone); lay.addRow("Email:", self.ed_email)
         lay.addRow("Địa chỉ:", self.ed_addr)
+        # placeholder + focus + tab order
         self.ed_name.setPlaceholderText("Nhập tên nhà cung cấp (bắt buộc)")
         self.ed_code.setPlaceholderText("Để trống nếu muốn tự sinh từ tên")
+        self.ed_name.setFocus()
+        try:
+            self.setTabOrder(self.ed_name, self.ed_code)
+            self.setTabOrder(self.ed_code, self.ed_phone)
+            self.setTabOrder(self.ed_phone, self.ed_email)
+            self.setTabOrder(self.ed_email, self.ed_addr)
+        except Exception:
+            pass
 
         if row:
             self.ed_code.setText(str(row.get("supplier_code",""))); self.ed_name.setText(str(row.get("supplier_name","")))
@@ -60,18 +69,21 @@ class SuppliersWidget(QWidget):
 
     # --- supplier code helpers ---
     def _slug_supplier_code(self, name: str, maxlen: int = 32) -> str:
-        import unicodedata, re
-        s = unicodedata.normalize("NFKD", (name or "").strip())
-        s = "".join(ch for ch in s if not unicodedata.combining(ch))  # bỏ dấu
-        s = s.upper()
-        s = re.sub(r"[^\w]+", "_", s, flags=re.ASCII)
+        # Giữ nguyên dấu Unicode. Chỉ đổi khoảng trắng -> '_' và loại ký tự không phải chữ/số/_.
+        import re
+        s = (name or "").strip().upper()
+        s = re.sub(r"\s+", "_", s)          # khoảng trắng -> _
+        s = re.sub(r"[^\w_]+", "", s)       # \w là Unicode: giữ chữ có dấu + số + '_'
         s = re.sub(r"_+", "_", s).strip("_")
         return (s or "NCC")[:maxlen]
 
     def _unique_supplier_code(self, base: str) -> str:
         code = base or "NCC"
         i = 1
-        while self.db.query("SELECT 1 FROM dbo.suppliers WHERE UPPER(supplier_code)=UPPER(?)", [code]):
+        # Use accent-sensitive collation so codes differing only by accents are distinct
+        # Try Vietnamese_100_CS_AS; if unavailable on the server this may raise SQL error.
+        # Optionally adjust to a fallback collation supported by your server.
+        while self.db.query("SELECT 1 FROM dbo.suppliers WHERE supplier_code COLLATE Vietnamese_100_CS_AS = ?", [code]):
             suf = f"_{i:02d}"
             code = (base[:32-len(suf)]).rstrip("_") + suf
             i += 1
@@ -87,7 +99,12 @@ class SuppliersWidget(QWidget):
         self.ed_search.setPlaceholderText("Tìm NCC: mã, tên, điện thoại, email, địa chỉ…")
         top.addWidget(self.ed_search, 1)
 
-        # phải: các nút
+        # phải: các nút (thêm nút Xóa lọc)
+        self.btn_clear = QPushButton("Xóa lọc")
+        self.btn_clear.setToolTip("Xóa từ khóa lọc")
+        self.btn_clear.clicked.connect(lambda: self._clear_filter())
+        top.addWidget(self.btn_clear)
+
         self.btn_add = QPushButton("Thêm nhà cung cấp")
         self.btn_toggle = QPushButton("Chế độ bảng vật tư")
         top.addStretch(1)
@@ -138,6 +155,11 @@ class SuppliersWidget(QWidget):
 
         # áp dụng lọc khi gõ
         self.ed_search.textChanged.connect(self._apply_filter)
+        # set initial clear button state
+        try:
+            self._update_clear_btn()
+        except Exception:
+            pass
 
     # data
     def _load(self):
@@ -229,6 +251,11 @@ class SuppliersWidget(QWidget):
             self.btn_toggle.setText("Chế độ danh sách")
             self.page_board.reload_all()
             self.stack.setCurrentIndex(1)
+            # apply current filter after board is populated
+            try:
+                QTimer.singleShot(0, self._apply_filter)
+            except Exception:
+                pass
         else:
             self._mode = "list"
             self.btn_toggle.setText("Chế độ bảng vật tư")
@@ -255,18 +282,59 @@ class SuppliersWidget(QWidget):
         elif act == a_delete:
             self._del()
 
+    # ---- Helpers for diacritic-insensitive search + clear button state ----
+    def _strip_diacritics(self, s: str) -> str:
+        import unicodedata
+        if not s: return ""
+        nfkd = unicodedata.normalize("NFKD", s)
+        return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+    def _has_diacritics(self, s: str) -> bool:
+        return s != self._strip_diacritics(s)
+
+    def _clear_filter(self):
+        try:
+            self.ed_search.clear()
+        except Exception:
+            pass
+
+    def _update_clear_btn(self):
+        active = bool((self.ed_search.text() if hasattr(self, 'ed_search') else "").strip())
+        if active:
+            # red prominent button when active
+            self.btn_clear.setStyleSheet("QPushButton{background:#ef4444;color:white;border-radius:4px;padding:6px 10px;}")
+        else:
+            self.btn_clear.setStyleSheet("")
+
     def _apply_filter(self):
-        q = (self.ed_search.text() if hasattr(self, "ed_search") else "").strip().lower()
-        terms = q.split()
+        q = (self.ed_search.text() if hasattr(self, "ed_search") else "").strip()
+        self._update_clear_btn()
+
+        # --- danh sách ---
+        terms = [t for t in q.lower().split() if t]
+        diacritic_sensitive = self._has_diacritics(q)
         for i in range(self.tbl.rowCount()):
             code = self.tbl.item(i,1).text() if self.tbl.item(i,1) else ""
             name = self.tbl.item(i,2).text() if self.tbl.item(i,2) else ""
             phone = self.tbl.item(i,3).text() if self.tbl.item(i,3) else ""
             other = self.tbl.item(i,4).text() if self.tbl.item(i,4) else ""
             hay = f"{code} {name} {phone} {other}".lower()
-            show = all(t in hay for t in terms)
+            if diacritic_sensitive:
+                target = hay
+                toks = terms
+            else:
+                target = self._strip_diacritics(hay)
+                toks = [self._strip_diacritics(t) for t in terms]
+            show = all(t in target for t in toks)
             self.tbl.setRowHidden(i, not show)
         self._auto_shrink_rows()
+
+        # --- board mode: delegate filtering to page_board (supplier sections) ---
+        if hasattr(self, "page_board") and self._mode == "board":
+            try:
+                self.page_board.apply_supplier_filter(q, diacritic_sensitive)
+            except Exception:
+                pass
 
     def _auto_shrink_rows(self):
         # Resize rows to contents so filtering immediately reflects compact rows
@@ -437,6 +505,27 @@ class SupplierMaterialsBoard(QWidget):
         # guard to prevent creating multiple add-material dialogs during reloads
         self._adding_material = False
 
+    def apply_supplier_filter(self, q: str, diacritic_sensitive: bool):
+        import unicodedata
+        def strip_diac(s: str) -> str:
+            nfkd = unicodedata.normalize("NFKD", s or "")
+            return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+        terms = [t.lower() for t in q.split() if t.strip()]
+        for sec in getattr(self, "sections", []):
+            s = sec.supplier if hasattr(sec, 'supplier') else {}
+            hay = " ".join(str(s.get(k, "") or "") for k in ("supplier_code","supplier_name","phone","email","address")).lower()
+            if diacritic_sensitive:
+                target = hay; toks = terms
+            else:
+                target = strip_diac(hay)
+                toks = [strip_diac(t) for t in terms]
+            visible = all(t in target for t in toks)
+            try:
+                sec.setVisible(visible)
+            except Exception:
+                pass
+
     @staticmethod
     def has_col(db: DatabaseManager, table: str, col: str) -> bool:
         try:
@@ -483,7 +572,8 @@ class SupplierMaterialsBoard(QWidget):
         self.lst_backlog = MaterialList(None)
         self.lst_backlog.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.lst_backlog.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.lst_backlog.moved_into.connect(self._backlog_drop)
+        # use silent assign when dragging into backlog
+        self.lst_backlog.moved_into.connect(lambda _minus1, ids: self._assign_supplier(None, ids, True))
         # Hiện nút "Tạo nhà cung cấp..." khi có chọn item
         self.lst_backlog.selectionModel().selectionChanged.connect(self._on_backlog_selection)
         # context menu for backlog list
@@ -539,22 +629,39 @@ class SupplierMaterialsBoard(QWidget):
         self.lbl_backlog.setText(f"Vật tư chưa gán NCC  ({self.lst_backlog.count()})")
 
     def _backlog_drop(self, _minus1: int, ids: List[int]):
-        self._assign_supplier(None, ids)
+        # non-interactive flow: be silent
+        self._assign_supplier(None, ids, True)
 
-    def _assign_supplier(self, supplier_id: Optional[int], ids: List[int]):
+    def _assign_supplier(self, supplier_id: Optional[int], ids: List[int], silent: bool = True):
+        # Silent assign used for drag-and-drop flows. Only show dialogs when silent=False.
         if not SupplierMaterialsBoard.has_col(self.db, 'dbo.materials', 'default_supplier_id'):
-            QMessageBox.warning(self, "Thiếu cột", "dbo.materials thiếu cột default_supplier_id"); return
+            if not silent:
+                QMessageBox.warning(self, "Thiếu cột", "dbo.materials thiếu cột default_supplier_id")
+            print("WARN: missing column default_supplier_id")
+            return
+        err = None
         try:
             for mid in ids:
                 if supplier_id is None:
                     self.db.execute("UPDATE dbo.materials SET default_supplier_id=NULL WHERE id=?", [int(mid)])
                 else:
                     self.db.execute("UPDATE dbo.materials SET default_supplier_id=? WHERE id=?", [int(supplier_id), int(mid)])
-            try: BUS.data_changed.emit("materials", "assign_supplier", ids, {"supplier_id": supplier_id})
-            except Exception: pass
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi", str(e))
-        self.reload_all()
+            err = e
+            if not silent:
+                QMessageBox.critical(self, "Lỗi", str(e))
+            print("ERROR assign_supplier:", e)
+
+        # emit bus events (materials + products) — ignore errors from BUS handlers
+        try:
+            BUS.data_changed.emit("materials", "assign_supplier", ids, {"supplier_id": supplier_id})
+            BUS.data_changed.emit("products", "materials_assigned", ids, {"supplier_id": supplier_id})
+        except Exception:
+            pass
+
+        # debounce reload: avoid multiple immediate reloads causing UI flicker
+        self._skip_next_reload = True
+        QTimer.singleShot(0, self.reload_all)
 
     def reload_all(self):
         # backlog
@@ -578,7 +685,8 @@ class SupplierMaterialsBoard(QWidget):
         sups = self.db.list_suppliers()
         for s in sups:
             sec = SupplierSection(self.db, s, self)
-            sec.lst.moved_into.connect(self._assign_supplier)
+            # when dragging into a supplier section, call assign silently
+            sec.lst.moved_into.connect(lambda target, ids, sid=s["id"]: self._assign_supplier(sid if target != -1 else None, ids, True))
             sec.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             self.sections.append(sec)
             self.scroll_lay.addWidget(sec)
@@ -604,7 +712,8 @@ class SupplierMaterialsBoard(QWidget):
         if act == a_del:
             self._delete_materials(ids)
         elif supplier_id is not None and act == a_unassign:
-            self._assign_supplier(None, ids)
+            # user-invoked unassign: show errors if any (silent=False)
+            self._assign_supplier(None, ids, False)
 
     def _delete_materials(self, ids: list[int]):
         if QMessageBox.question(self, "Xóa vật tư",
@@ -704,14 +813,18 @@ class SupplierMaterialsBoard(QWidget):
         dlg = SupplierDialog(self.db)
         if dlg.exec() != QDialog.Accepted: return
         d = dlg.get_data()
-        if not d["code"] or not d["name"]:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Mã và Tên NCC là bắt buộc"); return
+        name = (d.get("name") or "").strip()
+        if not name:
+            QMessageBox.warning(self, "Thiếu dữ liệu", "Tên NCC là bắt buộc"); return
+
+        code = d.get("code") or ""
+        code = code.strip() if code else self._unique_supplier_code(self._slug_supplier_code(name))
 
         try:
-            # Tạo NCC mới
-            self.db.supplier_upsert(None, d["code"], d["name"], d["phone"], d["email"], d["address"])
+            # Tạo NCC mới (cho phép mã để trống và tự sinh)
+            self.db.supplier_upsert(None, code, name, d.get("phone"), d.get("email"), d.get("address"))
             # Lấy id NCC vừa tạo
-            sup = self.db.query("SELECT TOP 1 id FROM dbo.suppliers WHERE supplier_code=?", [d["code"]])
+            sup = self.db.query("SELECT TOP 1 id FROM dbo.suppliers WHERE supplier_code=?", [code])
             if not sup: raise RuntimeError("Không lấy được ID nhà cung cấp m��i")
             sid = int(sup[0]["id"])
 
@@ -721,6 +834,10 @@ class SupplierMaterialsBoard(QWidget):
 
             try: BUS.data_changed.emit("materials", "assign_supplier", mat_ids, {"supplier_id": sid})
             except Exception: pass
+            try:
+                BUS.data_changed.emit("products", "materials_assigned", mat_ids, {"supplier_id": sid})
+            except Exception:
+                pass
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", str(e)); return
 

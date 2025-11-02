@@ -2634,7 +2634,8 @@ JOIN dbo.stg_products s
         self._bus_reload_pending = False
 
     def _on_bus(self, entity, action, ids, fields):
-        if entity != "products": return
+        # React to product-related events as well as material/supplier changes
+        if entity not in ("products", "materials", "suppliers"): return
         if self._bus_reload_pending: return
         self._bus_reload_pending = True
         QTimer.singleShot(150, lambda: self._do_bus_reload(action))
