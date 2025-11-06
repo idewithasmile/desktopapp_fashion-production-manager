@@ -56,292 +56,223 @@ class SupplierDialog(QDialog):
             "address": self.ed_addr.text().strip() or None,
         }
 
-# ---------------- Widget chính: 2 chế độ (Danh sách | Bảng vật tư) ----------------
+# (nếu đã có, giữ nguyên các lớp khác: SupplierDialog, SupplierMaterialsBoard, MaterialList, ...)
+
+# =========================
+# APPEND CUỐI FILE — ĐẢM BẢO CÓ LỚP `SuppliersWidget` ĐỂ app.py import
+# =========================
+from typing import Optional
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QStackedLayout,
+    QTableWidget, QTableWidgetItem, QAbstractItemView, QMenu, QDialog, QMessageBox
+)
+from PySide6.QtCore import Qt, QTimer
+
+from PySide6.QtWidgets import QHeaderView
+
 class SuppliersWidget(QWidget):
-    def __init__(self, db: DatabaseManager):
-        super().__init__()
+    def __init__(self, db, parent=None):
+        super().__init__(parent)
         self.db = db
-        self._mode = "list"  # "list" | "board"
-        self._build_ui()
-        self._load()
-        try: BUS.data_changed.connect(self._on_bus_changed)
+        try: self.db.ensure_supplier_optional_cols()
         except Exception: pass
+        self._ui()
+        self.reload()
 
-    # --- supplier code helpers ---
-    def _slug_supplier_code(self, name: str, maxlen: int = 32) -> str:
-        # Giữ nguyên dấu Unicode. Chỉ đổi khoảng trắng -> '_' và loại ký tự không phải chữ/số/_.
-        import re
-        s = (name or "").strip().upper()
-        s = re.sub(r"\s+", "_", s)          # khoảng trắng -> _
-        s = re.sub(r"[^\w_]+", "", s)       # \w là Unicode: giữ chữ có dấu + số + '_'
-        s = re.sub(r"_+", "_", s).strip("_")
-        return (s or "NCC")[:maxlen]
-
-    def _unique_supplier_code(self, base: str) -> str:
-        code = base or "NCC"
-        i = 1
-        # Use accent-sensitive collation so codes differing only by accents are distinct
-        # Try Vietnamese_100_CS_AS; if unavailable on the server this may raise SQL error.
-        # Optionally adjust to a fallback collation supported by your server.
-        while self.db.query("SELECT 1 FROM dbo.suppliers WHERE supplier_code COLLATE Vietnamese_100_CS_AS = ?", [code]):
-            suf = f"_{i:02d}"
-            code = (base[:32-len(suf)]).rstrip("_") + suf
-            i += 1
-            if i > 99: break
-        return code
-
-    def _build_ui(self):
-        root = QVBoxLayout(self)
+    # ---------- UI ----------
+    def _ui(self):
+        lay = QVBoxLayout(self)
 
         top = QHBoxLayout()
-        # trái: ô tìm kiếm
-        self.ed_search = QLineEdit(self)
-        self.ed_search.setPlaceholderText("Tìm NCC: mã, tên, điện thoại, email, địa chỉ…")
-        top.addWidget(self.ed_search, 1)
-
-        # phải: các nút (thêm nút Xóa lọc)
-        self.btn_clear = QPushButton("Xóa lọc")
-        self.btn_clear.setToolTip("Xóa từ khóa lọc")
-        self.btn_clear.clicked.connect(lambda: self._clear_filter())
-        top.addWidget(self.btn_clear)
-
-        self.btn_add = QPushButton("Thêm nhà cung cấp")
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("Tìm nhà cung cấp…")
+        self.btn_add = QPushButton("+ Thêm nhà cung cấp")
         self.btn_toggle = QPushButton("Chế độ bảng vật tư")
-        top.addStretch(1)
-        for b in (self.btn_add, self.btn_toggle):
-            top.addWidget(b)
+        top.addWidget(self.ed_search, 1)
+        top.addStretch()
+        top.addWidget(self.btn_add)
+        top.addWidget(self.btn_toggle)
+        lay.addLayout(top)
 
-        root.addLayout(top)
-
-        # stack
         self.stack = QStackedLayout()
-        root.addLayout(self.stack, 1)
 
-        # page 0: list
-        self.page_list = QWidget(self); lay_list = QVBoxLayout(self.page_list)
-        self.tbl = QTableWidget(0, 5, self.page_list)
-        self.tbl.setHorizontalHeaderLabels(["ID","Mã","Tên","Điện thoại","Email/Địa chỉ"])
-        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        # --- Page: Danh sách NCC ---
+        page_list = QWidget(); v1 = QVBoxLayout(page_list)
+        self.tbl = QTableWidget(0, 6)
+        self.tbl.setHorizontalHeaderLabels(["ID", "Mã", "Tên", "Điện thoại", "Email", "Địa chỉ"])
+        self._init_header_policy()
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tbl.verticalHeader().setVisible(False)
         self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tbl.customContextMenuRequested.connect(self._context_menu)
-        lay_list.addWidget(self.tbl, 1)
-        # không wrap để hàng không cao bất thường
-        self.tbl.setWordWrap(False)
-        try:
-            self.tbl.setTextElideMode(Qt.ElideRight)
-        except Exception:
-            pass
-        # auto-shrink khi dữ liệu thay đổi
-        if self.tbl.model() is not None:
-            self.tbl.model().rowsInserted.connect(lambda *_: QTimer.singleShot(0, self._auto_shrink_rows))
-            self.tbl.model().rowsRemoved.connect(lambda *_: QTimer.singleShot(0, self._auto_shrink_rows))
-            self.tbl.model().dataChanged.connect(lambda *_: QTimer.singleShot(0, self._auto_shrink_rows))
-        self.stack.addWidget(self.page_list)
+        v1.addWidget(self.tbl)
+        self.stack.addWidget(page_list)
 
-        # page 1: board
+        # --- Page: Bảng vật tư (board) ---
+        page_board = QWidget(); v2 = QVBoxLayout(page_board)
         self.page_board = SupplierMaterialsBoard(self.db)
-        self.stack.addWidget(self.page_board)
+        v2.addWidget(self.page_board)
+        self.stack.addWidget(page_board)
 
-        # events (Edit/Delete removed; actions via context menu remain)
+        lay.addLayout(self.stack)
+
+        # events
         self.btn_add.clicked.connect(self._add)
-        # tùy bản: nếu đã có _toggle_mode thì gắn, không thì bỏ qua
+        self.btn_toggle.clicked.connect(self._toggle_mode)
+        self.ed_search.textChanged.connect(lambda _=None: self.reload())
+        self.tbl.doubleClicked.connect(lambda _=None: self._edit())
+
+        self.stack.setCurrentIndex(0)
+        self._update_toggle_caption()
+
+    def _init_header_policy(self):
+        hh = self.tbl.horizontalHeader()
+        hh.setStretchLastSection(False)
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)        # ID
+        hh.setSectionResizeMode(1, QHeaderView.Interactive)  # Mã
+        hh.setSectionResizeMode(2, QHeaderView.Interactive)  # Tên 
+        hh.setSectionResizeMode(3, QHeaderView.Interactive)  # Điện thoại
+        hh.setSectionResizeMode(4, QHeaderView.Interactive)  # Email
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)     # Địa chỉ (Dãn hết phần còn lại)
+        self.tbl.setColumnWidth(0, 60)
+        self.tbl.setColumnWidth(1, 160)
+        self.tbl.setColumnWidth(2, 160)
+        self.tbl.setColumnWidth(3, 140)
+        self.tbl.setColumnWidth(4, 220)
+        QTimer.singleShot(0, self._rebalance_columns)
+
+    def _rebalance_columns(self, name_ratio: float = 0.5):
+        # name_ratio = phần dành cho cột Tên trong phần bề ngang còn lại (mặc định 50%)
         try:
-            self.btn_toggle.clicked.connect(self._toggle_mode)
+            vpw = self.tbl.viewport().width()
+            if vpw <= 0: return
+            fixed = (
+                self.tbl.columnWidth(0) +  # ID
+                self.tbl.columnWidth(1) +  # Mã
+                self.tbl.columnWidth(3) +  # Điện thoại
+                self.tbl.columnWidth(4)    # Email
+            )
+            avail = max(100, vpw - fixed)
+            w_name = max(120, int(avail * name_ratio))
+            w_addr = max(180, avail - w_name)
+            self.tbl.setColumnWidth(2, w_name)  # Tên
+            self.tbl.setColumnWidth(5, w_addr)  # Địa chỉ
         except Exception:
             pass
 
-        # áp dụng lọc khi gõ
-        self.ed_search.textChanged.connect(self._apply_filter)
-        # set initial clear button state
-        try:
-            self._update_clear_btn()
-        except Exception:
-            pass
+    def _update_toggle_caption(self):
+        if self.stack.currentIndex() == 0:
+            self.btn_toggle.setText("Chế độ bảng vật tư")
+        else:
+            self.btn_toggle.setText("Chế độ danh sách")
 
-    # data
-    def _load(self):
-        rows = self.db.list_suppliers()
+    # ---------- DATA ----------
+    def reload(self):
+        if self.stack.currentIndex() == 1:
+            # board page
+            try: self.page_board.reload_all()
+            except Exception: pass
+            return
+        # list page
+        vpos = self.tbl.verticalScrollBar().value() if self.tbl and self.tbl.verticalScrollBar() else 0
+        kw = (self.ed_search.text() or "").strip()
+        rows = self.db.list_suppliers_safe(kw)
         self.tbl.setRowCount(0)
-        for r in rows:
-            ridx = self.tbl.rowCount(); self.tbl.insertRow(ridx)
-            self.tbl.setItem(ridx, 0, QTableWidgetItem(str(r.get("id",""))))
-            self.tbl.setItem(ridx, 1, QTableWidgetItem(str(r.get("supplier_code",""))))
-            self.tbl.setItem(ridx, 2, QTableWidgetItem(str(r.get("supplier_name",""))))
-            self.tbl.setItem(ridx, 3, QTableWidgetItem(str(r.get("phone","") or "")))
-            self.tbl.setItem(ridx, 4, QTableWidgetItem(self._fmt_contact(r)))
-        self.tbl.resizeRowsToContents()
-        # Áp dụng filter (nếu có) ngay sau khi nạp dữ liệu
-        try:
-            self._apply_filter()
-            # ensure rows are resized after filtering
-            try:
-                self._auto_shrink_rows()
-            except Exception:
-                pass
-        except Exception:
-            pass
+        for r in (rows or []):
+            rr = self.tbl.rowCount()
+            self.tbl.insertRow(rr)
+            vals = [
+                r.get("id"), r.get("supplier_code"), r.get("supplier_name"),
+                r.get("phone"), r.get("email"), r.get("address")
+            ]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem("" if val is None else str(val))
+                if c == 0:
+                    it.setData(Qt.UserRole, r.get("id"))
+                self.tbl.setItem(rr, c, it)
+        QTimer.singleShot(0, lambda v=vpos: self.tbl.verticalScrollBar().setValue(v))
+        QTimer.singleShot(0, self._rebalance_columns)
 
-    @staticmethod
-    def _fmt_contact(r: dict) -> str:
-        parts = []
-        if r.get("email"): parts.append(str(r["email"]))
-        if r.get("address"): parts.append(str(r["address"]))
-        return " · ".join(parts)
-
+    # ---------- HELPERS ----------
     def _selected_id(self) -> Optional[int]:
-        items = self.tbl.selectedItems()
-        if not items: return None
-        row = items[0].row()
-        it = self.tbl.item(row, 0)
-        try: return int(it.text())
+        r = self.tbl.currentRow()
+        if r < 0: return None
+        it = self.tbl.item(r, 0)
+        try: return int(it.data(Qt.UserRole)) if it and it.data(Qt.UserRole) is not None else None
         except Exception: return None
 
-    # CRUD
+    # ---------- CONTEXT MENU ----------
+    def _context_menu(self, pos):
+        m = QMenu(self)
+        a_edit = m.addAction("Sửa")
+        a_del  = m.addAction("Xóa")
+        act = m.exec(self.tbl.viewport().mapToGlobal(pos))
+        if act == a_edit: self._edit()
+        elif act == a_del: self._del()
+
+    # ---------- CRUD ----------
     def _add(self):
-        dlg = SupplierDialog(self.db)
-        if dlg.exec() != QDialog.Accepted: return
-        d = dlg.get_data()
-        if not d["name"]:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Tên là bắt buộc"); return
-        code = d["code"].strip() if d["code"] else self._unique_supplier_code(self._slug_supplier_code(d["name"]))
-        self.db.supplier_upsert(None, code, d["name"], d["phone"], d["email"], d["address"])
-        self._reload_current()
+        dlg = SupplierDialog(self.db, None)
+        if dlg.exec() == QDialog.Accepted:
+            d = dlg.get_data()
+            if not (d.get("name") or ""):
+                QMessageBox.warning(self, "Thiếu dữ liệu", "Tên là bắt buộc"); return
+            self.db.supplier_upsert(None, d.get("code",""), d.get("name",""), d.get("phone",""), d.get("email",""), d.get("address",""))
+            try: BUS.data_changed.emit("suppliers", "upsert", [], {"code": d.get("code","")})
+            except Exception: pass
+            self.reload()
 
     def _edit(self):
         sid = self._selected_id()
         if not sid: return
-        row = self._row_by_id(sid)
+        row = self.db.get_supplier_by_id_safe(sid)
+        if not row: return
         dlg = SupplierDialog(self.db, row)
-        if dlg.exec() != QDialog.Accepted: return
-        d = dlg.get_data()
-        # nếu mã bỏ trống thì giữ nguyên mã cũ
-        code = d["code"].strip() if d["code"] else row.get("supplier_code")
-        if not d["name"]:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Tên là bắt buộc"); return
-        self.db.supplier_upsert(sid, code, d["name"], d["phone"], d["email"], d["address"])
-        self._reload_current()
+        if dlg.exec() == QDialog.Accepted:
+            d = dlg.get_data()
+            if not (d.get("name") or ""):
+                QMessageBox.warning(self, "Thiếu dữ liệu", "Tên là bắt buộc"); return
+            self.db.supplier_upsert(int(sid), d.get("code",""), d.get("name",""), d.get("phone",""), d.get("email",""), d.get("address",""))
+            try: BUS.data_changed.emit("suppliers", "upsert", [sid], {"code": d.get("code","")})
+            except Exception: pass
+            self.reload()
 
     def _del(self):
         sid = self._selected_id()
         if not sid: return
-        if QMessageBox.question(self, "Xóa", "Xóa nhà cung cấp này?") != QMessageBox.Yes: return
-        self.db.supplier_delete(sid)
-        self._reload_current()
+        try:
+            n = int(self.db.scalar("SELECT COUNT(1) FROM dbo.materials WHERE default_supplier_id=?", [sid]) or 0)
+        except Exception:
+            n = 0
+        if n > 0:
+            QMessageBox.warning(self, "Không thể xóa",
+                                f"Nhà cung cấp đang có {n} vật tư. Hãy tháo hết trước khi xóa.")
+            return
+        if QMessageBox.question(self, "Xác nhận xóa", "Xóa nhà cung cấp này?") != QMessageBox.Yes:
+            return
+        try:
+            self.db.supplier_delete(sid)
+            try: BUS.data_changed.emit("suppliers", "delete", [sid], {})
+            except Exception: pass
+            self.reload()
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi xóa nhà cung cấp", str(e))
 
-    def _row_by_id(self, sid: int) -> dict:
-        for i in range(self.tbl.rowCount()):
-            if int(self.tbl.item(i,0).text()) == sid:
-                return {
-                    "id": sid,
-                    "supplier_code": self.tbl.item(i,1).text(),
-                    "supplier_name": self.tbl.item(i,2).text(),
-                    "phone": self.tbl.item(i,3).text() or None,
-                    "email": None,
-                    "address": None
-                }
-        return {}
-
-    # Mode switching
+    # ---------- Toggle ----------
     def _toggle_mode(self):
-        if self._mode == "list":
-            self._mode = "board"
-            self.btn_toggle.setText("Chế độ danh sách")
-            self.page_board.reload_all()
+        if self.stack.currentIndex() == 0:
             self.stack.setCurrentIndex(1)
-            # apply current filter after board is populated
-            try:
-                QTimer.singleShot(0, self._apply_filter)
-            except Exception:
-                pass
+            try: self.page_board.reload_all()
+            except Exception: pass
         else:
-            self._mode = "list"
-            self.btn_toggle.setText("Chế độ bảng vật tư")
-            self._load()
             self.stack.setCurrentIndex(0)
+            self.reload()
+        self._update_toggle_caption()
 
-    def _reload_current(self):
-        if self._mode == "list":
-            self._load()
-        else:
-            self.page_board.reload_all()
-
-    def _on_bus_changed(self, *_):
-        self._reload_current()
-
-    # context menu
-    def _context_menu(self, pos):
-        m = QMenu(self)
-        a_edit   = m.addAction("Sửa nhà cung cấp")
-        a_delete = m.addAction("Xóa nhà cung cấp")
-        act = m.exec(self.tbl.viewport().mapToGlobal(pos))
-        if act == a_edit:
-            self._edit()
-        elif act == a_delete:
-            self._del()
-
-    # ---- Helpers for diacritic-insensitive search + clear button state ----
-    def _strip_diacritics(self, s: str) -> str:
-        import unicodedata
-        if not s: return ""
-        nfkd = unicodedata.normalize("NFKD", s)
-        return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-
-    def _has_diacritics(self, s: str) -> bool:
-        return s != self._strip_diacritics(s)
-
-    def _clear_filter(self):
-        try:
-            self.ed_search.clear()
-        except Exception:
-            pass
-
-    def _update_clear_btn(self):
-        active = bool((self.ed_search.text() if hasattr(self, 'ed_search') else "").strip())
-        if active:
-            # red prominent button when active
-            self.btn_clear.setStyleSheet("QPushButton{background:#ef4444;color:white;border-radius:4px;padding:6px 10px;}")
-        else:
-            self.btn_clear.setStyleSheet("")
-
-    def _apply_filter(self):
-        q = (self.ed_search.text() if hasattr(self, "ed_search") else "").strip()
-        self._update_clear_btn()
-
-        # --- danh sách ---
-        terms = [t for t in q.lower().split() if t]
-        diacritic_sensitive = self._has_diacritics(q)
-        for i in range(self.tbl.rowCount()):
-            code = self.tbl.item(i,1).text() if self.tbl.item(i,1) else ""
-            name = self.tbl.item(i,2).text() if self.tbl.item(i,2) else ""
-            phone = self.tbl.item(i,3).text() if self.tbl.item(i,3) else ""
-            other = self.tbl.item(i,4).text() if self.tbl.item(i,4) else ""
-            hay = f"{code} {name} {phone} {other}".lower()
-            if diacritic_sensitive:
-                target = hay
-                toks = terms
-            else:
-                target = self._strip_diacritics(hay)
-                toks = [self._strip_diacritics(t) for t in terms]
-            show = all(t in target for t in toks)
-            self.tbl.setRowHidden(i, not show)
-        self._auto_shrink_rows()
-
-        # --- board mode: delegate filtering to page_board (supplier sections) ---
-        if hasattr(self, "page_board") and self._mode == "board":
-            try:
-                self.page_board.apply_supplier_filter(q, diacritic_sensitive)
-            except Exception:
-                pass
-
-    def _auto_shrink_rows(self):
-        # Resize rows to contents so filtering immediately reflects compact rows
-        try:
-            self.tbl.resizeRowsToContents()
-        except Exception:
-            pass
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._rebalance_columns)
 
 
 # ---------------- Bảng kéo-thả vật tư theo NCC ----------------

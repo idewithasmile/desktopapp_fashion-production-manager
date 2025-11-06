@@ -62,6 +62,68 @@ class DatabaseManager:
         if self.cnxn: self.cnxn.commit()
         return [dict(zip(cols, r)) for r in rows]
 
+    # --- ADD: check column existence ---
+    def has_col(self, table: str, col: str) -> bool:
+        try:
+            return bool(self.scalar(
+                "SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(?) AND name = ?",
+                [table, col]
+            ))
+        except Exception:
+            return False
+
+    # --- ADD: ensure optional columns for suppliers (safe, idempotent) ---
+    def ensure_supplier_optional_cols(self):
+        try:
+            if not self.has_col("dbo.suppliers", "phone"):
+                self.execute("ALTER TABLE dbo.suppliers ADD phone NVARCHAR(64) NULL")
+            if not self.has_col("dbo.suppliers", "email"):
+                self.execute("ALTER TABLE dbo.suppliers ADD email NVARCHAR(255) NULL")
+            if not self.has_col("dbo.suppliers", "address"):
+                self.execute("ALTER TABLE dbo.suppliers ADD address NVARCHAR(255) NULL")
+        except Exception:
+            # thiếu quyền -> bỏ qua (UI vẫn hoạt động nhờ truy vấn an toàn phía dưới)
+            pass
+
+    # --- ADD: safe supplier list (never references missing columns) ---
+    def list_suppliers_safe(self, kw: str | None = None):
+        has_phone  = self.has_col("dbo.suppliers", "phone")
+        has_email  = self.has_col("dbo.suppliers", "email")
+        has_addr   = self.has_col("dbo.suppliers", "address")
+        sel_cols = [
+            "id", "supplier_code", "supplier_name",
+            ("phone"   if has_phone else "CAST(NULL AS NVARCHAR(1)) AS phone"),
+            ("email"   if has_email else "CAST(NULL AS NVARCHAR(1)) AS email"),
+            ("address" if has_addr  else "CAST(NULL AS NVARCHAR(1)) AS address"),
+        ]
+        base_sql = f"SELECT {', '.join(sel_cols)} FROM dbo.suppliers"
+        params: list[str] = []
+        if kw:
+            where = ["supplier_name LIKE ?", "supplier_code LIKE ?"]
+            params.extend([f"%{kw}%", f"%{kw}%"])
+            if has_phone:
+                where.append("ISNULL(phone,'') LIKE ?");  params.append(f"%{kw}%")
+            if has_email:
+                where.append("ISNULL(email,'') LIKE ?");  params.append(f"%{kw}%")
+            if has_addr:
+                where.append("ISNULL(address,'') LIKE ?"); params.append(f"%{kw}%")
+            sql = f"{base_sql} WHERE {' OR '.join(where)} ORDER BY id DESC"
+        else:
+            sql = f"{base_sql} ORDER BY id DESC"
+        return self.query(sql, params)
+
+    # --- ADD: safe supplier by id (never references missing columns) ---
+    def get_supplier_by_id_safe(self, supplier_id: int):
+        has_phone  = self.has_col("dbo.suppliers", "phone")
+        has_email  = self.has_col("dbo.suppliers", "email")
+        has_addr   = self.has_col("dbo.suppliers", "address")
+        sel_cols = ["id", "supplier_code", "supplier_name"]
+        if has_phone: sel_cols.append("phone")
+        if has_email: sel_cols.append("email")
+        if has_addr:  sel_cols.append("address")
+        rows = self.query(f"SELECT TOP 1 {', '.join(sel_cols)} FROM dbo.suppliers WHERE id=?", [supplier_id])
+        return rows[0] if rows else None
+
     def execute(self, sql: str, params: Optional[list] = None) -> None:
         cur = self._ensure_cursor(); cur.execute(sql, params or []); self.cnxn.commit()
 
@@ -722,24 +784,27 @@ END
         sql = f"SELECT {', '.join(sel)} FROM dbo.suppliers ORDER BY supplier_code"
         return self.query(sql)
 
-    def supplier_upsert(self, supplier_id: int | None, code: str, name: str, phone: str | None = None, email: str | None = None, address: str | None = None):
-        cols = {r["name"] for r in self.query(
-            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('dbo.suppliers')"
-        )}
+    def supplier_upsert(self, supplier_id: int | None, supplier_code: str, supplier_name: str, phone: str | None = None, email: str | None = None, address: str | None = None):
+        cols = ["supplier_code", "supplier_name"]
+        vals: list = [supplier_code, supplier_name]
+        if self.has_col("dbo.suppliers", "phone"):
+            cols.append("phone"); vals.append(phone)
+        if self.has_col("dbo.suppliers", "email"):
+            cols.append("email"); vals.append(email)
+        if self.has_col("dbo.suppliers", "address"):
+            cols.append("address"); vals.append(address)
+
         if supplier_id:
-            sets, params = ["supplier_code=?", "supplier_name=?"], [code, name]
-            if "phone" in cols:   sets.append("phone=?");   params.append(phone)
-            if "email" in cols:   sets.append("email=?");   params.append(email)
-            if "address" in cols: sets.append("address=?"); params.append(address)
-            params.append(supplier_id)
-            self.execute(f"UPDATE dbo.suppliers SET {', '.join(sets)} WHERE id=?", params)
+            set_clause = ", ".join(f"{c}=?" for c in cols)
+            self.execute(f"UPDATE dbo.suppliers SET {set_clause} WHERE id=?", [*vals, int(supplier_id)])
         else:
-            fields = ["supplier_code", "supplier_name"]; q = ["?", "?"]; params = [code, name]
-            if "phone" in cols:   fields.append("phone");   q.append("?"); params.append(phone)
-            if "email" in cols:   fields.append("email");   q.append("?"); params.append(email)
-            if "address" in cols: fields.append("address"); q.append("?"); params.append(address)
-            self.execute(f"INSERT INTO dbo.suppliers({', '.join(fields)}) VALUES ({', '.join(q)})", params)
-        notify("suppliers", "upsert", [], {"code": code})
+            placeholders = ",".join("?" for _ in cols)
+            self.execute(f"INSERT INTO dbo.suppliers ({','.join(cols)}) VALUES ({placeholders})", vals)
+
+        try:
+            notify("suppliers", "upsert", [], {"code": supplier_code})
+        except Exception:
+            pass
 
     def supplier_delete(self, supplier_id: int):
         self.execute("DELETE FROM dbo.suppliers WHERE id=?", [supplier_id])
