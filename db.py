@@ -72,6 +72,105 @@ class DatabaseManager:
         except Exception:
             return False
 
+    # NEW: factories list with optional cols + suppliers (built in Python, no STRING_AGG dependency)
+    def list_factories_safe_with_suppliers(self, kw: str | None = None):
+        has_phone  = self.has_col("dbo.factories", "phone")
+        has_email  = self.has_col("dbo.factories", "email")
+        has_addr   = self.has_col("dbo.factories", "address")
+        has_cp     = self.has_col("dbo.factories", "contact_person")
+        sel = ["id", "factory_code", "factory_name"]
+        if has_cp:   sel.append("contact_person")
+        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS contact_person")
+        if has_phone:sel.append("phone")
+        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS phone")
+        if has_email:sel.append("email")
+        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS email")
+        if has_addr: sel.append("address")
+        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS address")
+        base_sql = f"SELECT {', '.join(sel)} FROM dbo.factories"
+        params = []
+        if kw:
+            # Tìm không dấu: dùng COLLATE Vietnamese_CI_AI cho cả cột và tham số
+            where = [
+                "(factory_name COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)",
+                "(factory_code COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)",
+            ]
+            params += [f"%{kw}%", f"%{kw}%"]
+            if has_cp:
+                where.append("(ISNULL(contact_person,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
+                params.append(f"%{kw}%")
+            if has_phone:
+                where.append("(ISNULL(phone,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
+                params.append(f"%{kw}%")
+            if has_email:
+                where.append("(ISNULL(email,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
+                params.append(f"%{kw}%")
+            if has_addr:
+                where.append("(ISNULL(address,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
+                params.append(f"%{kw}%")
+            sql = f"{base_sql} WHERE {' OR '.join(where)} ORDER BY id DESC"
+        else:
+            sql = f"{base_sql} ORDER BY id DESC"
+        facs = self.query(sql, params) or []
+        # suppliers map
+        suppliers_map = {}
+        try:
+            rows = self.query(
+                "SELECT fs.factory_id, s.supplier_code, s.supplier_name "
+                "FROM dbo.factory_suppliers fs "
+                "JOIN dbo.suppliers s ON s.id = fs.supplier_id", []
+            ) or []
+            for r in rows:
+                fid = int(r["factory_id"])
+                suppliers_map.setdefault(fid, []).append(
+                    f'{r.get("supplier_code") or ""} — {r.get("supplier_name") or ""}'.strip(" —")
+                )
+        except Exception:
+            suppliers_map = {}
+        # attach suppliers string
+        for f in facs:
+            fid = int(f["id"])
+            # MỖI NHÀ CUNG CẤP TRÊN 1 DÒNG
+            f["suppliers"] = "\n".join(suppliers_map.get(fid, []))
+        return facs
+
+    # === NEW: ensure factories optional column + M2M table with suppliers ===
+    def ensure_factory_optional_cols(self):
+        try:
+            if not self.has_col("dbo.factories", "contact_person"):
+                self.execute("ALTER TABLE dbo.factories ADD contact_person NVARCHAR(128) NULL")
+        except Exception:
+            pass
+        try:
+            self.execute("""
+IF OBJECT_ID('dbo.factory_suppliers','U') IS NULL
+BEGIN
+    CREATE TABLE dbo.factory_suppliers(
+        factory_id  INT NOT NULL,
+        supplier_id INT NOT NULL,
+        CONSTRAINT PK_factory_suppliers PRIMARY KEY CLUSTERED(factory_id, supplier_id),
+        CONSTRAINT FK_fs_factory  FOREIGN KEY(factory_id)  REFERENCES dbo.factories(id)  ON DELETE CASCADE,
+        CONSTRAINT FK_fs_supplier FOREIGN KEY(supplier_id) REFERENCES dbo.suppliers(id) ON DELETE CASCADE
+    );
+END
+""")
+        except Exception:
+            pass
+
+    # === NEW: minimal supplier list for checkbox ===
+    def list_suppliers_min(self):
+        return self.query("SELECT id, supplier_code, supplier_name FROM dbo.suppliers ORDER BY supplier_name ASC", [])
+
+    # === NEW: get/set M2M suppliers of a factory ===
+    def factory_suppliers_get(self, factory_id: int) -> list[int]:
+        rows = self.query("SELECT supplier_id FROM dbo.factory_suppliers WHERE factory_id=?", [int(factory_id)])
+        return [int(r["supplier_id"]) for r in rows] if rows else []
+
+    def factory_suppliers_set(self, factory_id: int, supplier_ids: list[int]):
+        self.execute("DELETE FROM dbo.factory_suppliers WHERE factory_id=?", [int(factory_id)])
+        for sid in (supplier_ids or []):
+            self.execute("INSERT INTO dbo.factory_suppliers(factory_id, supplier_id) VALUES(?,?)", [int(factory_id), int(sid)])
+
     # --- ADD: ensure optional columns for suppliers (safe, idempotent) ---
     def ensure_supplier_optional_cols(self):
         try:
@@ -1719,18 +1818,34 @@ END
         self.cnxn.commit()
         return int(self.query("SELECT id FROM dbo.suppliers WHERE supplier_code=?", [code])[0]["id"])
 
-    def factory_upsert(self, factory_id: int | None, code: str, name: str, phone: str = "", email: str = "", address: str = "", contact: str = "", supplier_id: int | None = None):
+    def factory_upsert(self, factory_id, factory_code, factory_name, phone=None, email=None, address=None, contact_person=None):
+        # Build column list dynamically
+        cols = ["factory_code", "factory_name"]
+        vals = [factory_code, factory_name]
+        if self.has_col("dbo.factories", "phone"):
+            cols.append("phone"); vals.append(phone)
+        if self.has_col("dbo.factories", "email"):
+            cols.append("email"); vals.append(email)
+        if self.has_col("dbo.factories", "address"):
+            cols.append("address"); vals.append(address)
+        if self.has_col("dbo.factories", "contact_person"):
+            cols.append("contact_person"); vals.append(contact_person)
+        # UPDATE
         if factory_id:
-            self.execute("""UPDATE dbo.factories
-                            SET factory_code=?, factory_name=?,
-                                phone=?, email=?, address=?, contact=?, supplier_id=?
-                            WHERE id=?""",
-                         [code, name, phone, email, address, contact, supplier_id, factory_id])
-        else:
-            self.execute("""INSERT INTO dbo.factories(factory_code,factory_name,phone,email,address,contact,supplier_id)
-                            VALUES (?,?,?,?,?,?,?)""",
-                         [code, name, phone, email, address, contact, supplier_id])
-        notify("factories", "upsert", [], {"code": code})
+            set_clause = ", ".join(f"{c}=?" for c in cols)
+            self.execute(f"UPDATE dbo.factories SET {set_clause} WHERE id=?", [*vals, int(factory_id)])
+            return int(factory_id)
+        # INSERT with OUTPUT to get id reliably
+        placeholders = ",".join("?" for _ in cols)
+        sql = (
+            f"DECLARE @t TABLE(id INT);"
+            f"INSERT INTO dbo.factories ({','.join(cols)}) "
+            f"OUTPUT INSERTED.id INTO @t "
+            f"VALUES ({placeholders}); "
+            f"SELECT TOP 1 id FROM @t;"
+        )
+        new_id = self.scalar(sql, vals)
+        return int(new_id) if new_id is not None else None
 
     def factory_delete(self, factory_id: int):
         self.execute("DELETE FROM dbo.factories WHERE id=?", [factory_id])
