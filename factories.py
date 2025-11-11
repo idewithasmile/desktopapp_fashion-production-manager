@@ -5,8 +5,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QLineEdit, QGroupBox, QListWidget, QListWidgetItem, QListView, QScrollArea,
     QStackedLayout, QMenu, QSizePolicy, QDialog, QFormLayout, QMessageBox, QHeaderView
 )
-from PySide6.QtCore import Qt, QTimer, QSize
-from PySide6.QtGui import QStandardItemModel, QStandardItem
+from PySide6.QtCore import Qt, QTimer, QSize, QModelIndex
+from PySide6.QtGui import QStandardItemModel, QStandardItem, QBrush, QColor, QFont
 from db import DatabaseManager
 from common import BUS
 
@@ -26,12 +26,18 @@ class FactoryDialog(QDialog):
         # suppliers checklist (model-based, checkable)
         self.lst_sup = QListView()
         self.lst_sup.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.lst_sup.setSelectionMode(QAbstractItemView.NoSelection)
+        self.lst_sup.setSelectionMode(QAbstractItemView.SingleSelection)  # cho phép click cả hàng
         self.lst_sup.setAlternatingRowColors(True)
         self.lst_sup.setUniformItemSizes(True)
         self.lst_sup.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.sup_model = QStandardItemModel(self.lst_sup)
         self.lst_sup.setModel(self.sup_model)
+        try: self.lst_sup.clicked.disconnect()
+        except Exception: pass
+        self.lst_sup.clicked.connect(self._toggle_by_index)
+        try: self.sup_model.itemChanged.disconnect()
+        except Exception: pass
+        self.sup_model.itemChanged.connect(self._on_sup_item_changed)
         self._load_suppliers_checklist()
         # layout
         form = QFormLayout()
@@ -59,14 +65,50 @@ class FactoryDialog(QDialog):
         self.sup_model.clear()
         for r in sup_rows:
             sid = int(r["id"])
-            label = f'{(r.get("supplier_code") or "").strip()} — {(r.get("supplier_name") or "").strip()}'
-            it = QStandardItem(label)
+            base_label = f'{(r.get("supplier_code") or "").strip()} — {(r.get("supplier_name") or "").strip()}'
+            it = QStandardItem(base_label)
             it.setCheckable(True)
             it.setCheckState(Qt.Checked if sid in checked_ids else Qt.Unchecked)
             it.setData(sid, Qt.UserRole)
+            it.setData(base_label, Qt.UserRole + 1)  # lưu nhãn gốc
             it.setEditable(False)
-            it.setSelectable(False)
+            it.setSelectable(True)
             self.sup_model.appendRow(it)
+        self._refresh_sup_visual_all()
+
+    # ====== UI feedback rõ ràng: tick hiển thị, tô màu hàng được chọn ======
+    def _decorate_item(self, it: QStandardItem):
+        if not it: return
+        base = it.data(Qt.UserRole + 1) or it.text()
+        checked = (it.checkState() == Qt.Checked)
+        # tiền tố dấu check rõ ràng
+        it.setText(("✓ " if checked else "□ ") + base)
+        # màu chữ và nền
+        if checked:
+            it.setForeground(QBrush(QColor("#0f766e")))       # đậm hơn
+            it.setBackground(QBrush(QColor(16, 185, 129, 36))) # xanh nhạt
+            f = it.font() if isinstance(it.font(), QFont) else QFont()
+            f.setBold(True); it.setFont(f)
+        else:
+            it.setForeground(QBrush())    # reset
+            it.setBackground(QBrush())    # reset
+            f = it.font() if isinstance(it.font(), QFont) else QFont()
+            f.setBold(False); it.setFont(f)
+
+    def _refresh_sup_visual_all(self):
+        for i in range(self.sup_model.rowCount()):
+            self._decorate_item(self.sup_model.item(i))
+        self.lst_sup.viewport().update()
+
+    def _on_sup_item_changed(self, it: QStandardItem):
+        # khi người dùng click vào ô nhỏ checkbox hoặc khi ta toggle bằng code
+        self._decorate_item(it)
+
+    def _toggle_by_index(self, idx: QModelIndex):
+        if not idx.isValid(): return
+        it = self.sup_model.itemFromIndex(idx)
+        if not it or not it.isCheckable(): return
+        it.setCheckState(Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked)
 
     def _accept(self):
         if not self.ed_name.text().strip():
