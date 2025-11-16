@@ -2,26 +2,28 @@ from __future__ import annotations
 from datetime import date, timedelta, datetime
 from typing import Optional, List, Dict, Tuple
 
-from PySide6.QtCore import Qt, QRectF, QDate, Signal, QObject
+from PySide6.QtCore import Qt, QRectF, QDate, Signal, QObject, QTimer
 from PySide6.QtGui import QBrush, QPen, QPainter, QColor, QCursor, QFont
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QDateEdit,
     QStackedWidget, QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox,
     QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsItem, QDialog, QFormLayout, QDialogButtonBox, QLabel,
-    QMenu, QLineEdit, QDoubleSpinBox, QSizePolicy, QGraphicsTextItem
+    QMenu, QLineEdit, QListWidget, QListWidgetItem, QDoubleSpinBox, QSizePolicy, QGraphicsTextItem
 )
 
 from db import DatabaseManager
 from common import BUS
+# reuse QtySpin defined in backlog (lightweight numeric widget with same API)
+from backlog import QtySpin
 
-DAY_W = 18
-ROW_H = 34
-BAR_H = 22
-HANDLE_W = 6
-LEFT_W = 240
-HEAD_H1 = 24
-HEAD_H2 = 18
+LEFT_W   = 200
+HEAD_H1  = 22   # thanh tháng
+HEAD_H2  = 20   # thanh ngày
+ROW_H    = 28
+BAR_H    = 18
+HANDLE_W = 4
 TOP_GAP_ROWS = 1  # chừa 1 hàng trống dưới header
+DAY_W    = 26  # độ rộng 1 cột ngày (vừa đủ 2 chữ số)
 
 # ---------------- Dialog chỉnh ngày ----------------
 class DeadlineDialog(QDialog):
@@ -44,12 +46,16 @@ class DeadlineDialog(QDialog):
                 self.ed_end.date().toString("yyyy-MM-dd"))
 
 class AddWorkOrderDialog(QDialog):
-    def __init__(self, db: DatabaseManager, parent=None):
+    def __init__(self, db: DatabaseManager, parent=None, auto_status_fn=None):
         super().__init__(parent)
+        self.db = db
+        self._auto_status_fn = auto_status_fn or (lambda *_: "PLANNED")
         self.setWindowTitle("Thêm công việc")
         lay = QFormLayout(self)
 
         self.ed_wo  = QLineEdit(self);  self.ed_wo.setPlaceholderText("WO2025...")
+        # auto-fill hint / auto-generate if left blank
+        self.ed_wo.editingFinished.connect(self._on_wo_no_finished)
         # sản phẩm
         self.cb_prod = QComboBox(self)
         for r in db.list_products_basic():
@@ -59,10 +65,17 @@ class AddWorkOrderDialog(QDialog):
         for r in db.query("SELECT id, factory_name FROM dbo.factories ORDER BY factory_name"):
             self.cb_fac.addItem(r["factory_name"], int(r["id"]))
 
-        self.sp_qty = QDoubleSpinBox(self); self.sp_qty.setRange(0, 10_000_000); self.sp_qty.setDecimals(3); self.sp_qty.setValue(100.0)
+        # use QtySpin (proxy wrapper) so we can reuse consistent numeric UI across app
+        try:
+            self.sp_qty = QtySpin(self)
+        except Exception:
+            # fallback if import fails
+            from PySide6.QtWidgets import QDoubleSpinBox
+            self.sp_qty = QDoubleSpinBox(self); self.sp_qty.setRange(0, 10_000_000); self.sp_qty.setDecimals(3); self.sp_qty.setValue(100.0)
         self.de_start = QDateEdit(self); self.de_start.setCalendarPopup(True); self.de_start.setDate(QDate.currentDate())
         self.de_end   = QDateEdit(self); self.de_end.setCalendarPopup(True); self.de_end.setDate(QDate.currentDate().addDays(7))
-        self.cb_status = QComboBox(self); self.cb_status.addItems(["PLANNED","IN_PROGRESS","DONE"])
+        self.ed_status = QLineEdit(self)
+        self.ed_status.setReadOnly(True)
 
         lay.addRow("WO No:", self.ed_wo)
         lay.addRow("Sản phẩm:", self.cb_prod)
@@ -70,11 +83,23 @@ class AddWorkOrderDialog(QDialog):
         lay.addRow("Số lượng:", self.sp_qty)
         lay.addRow("Bắt đầu:", self.de_start)
         lay.addRow("Deadline:", self.de_end)
-        lay.addRow("Trạng thái:", self.cb_status)
+        lay.addRow("Trạng thái:", self.ed_status)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept); btns.rejected.connect(self.reject)
         lay.addRow(btns)
+
+        # keep deadline consistent (deadline >= start)
+        self.de_start.dateChanged.connect(self._on_start_changed)
+        self.de_start.dateChanged.connect(self._refresh_status)
+        self.de_end.dateChanged.connect(self._refresh_status)
+
+        # refresh placeholder (suggest next WO no) when dialog is created
+        try:
+            self._refresh_wo_no_placeholder()
+        except Exception:
+            pass
+        self._refresh_status()
 
     def values(self) -> dict:
         return dict(
@@ -84,8 +109,69 @@ class AddWorkOrderDialog(QDialog):
             qty=float(self.sp_qty.value()),
             start=self.de_start.date().toString("yyyy-MM-dd"),
             end=self.de_end.date().toString("yyyy-MM-dd"),
-            status=self.cb_status.currentText(),
+            status=self.ed_status.text(),
         )
+
+    # ----- helper: generate / suggest next WO No -----
+    def _date_for_wo(self):
+        # today's date - used when generating the WO prefix
+        from datetime import date
+        return date.today()
+
+    def _generate_next_wo_no(self) -> str:
+        # format: WOyyyymmddNNN
+        try:
+            d = self._date_for_wo()
+            prefix = d.strftime("WO%Y%m%d")
+            # get last one starting with prefix
+            rows = self.db.query("SELECT TOP 1 wo_no FROM dbo.work_orders WHERE wo_no LIKE ? ORDER BY wo_no DESC", [prefix + '%'])
+            if rows and rows[0].get('wo_no'):
+                last = rows[0]['wo_no']
+                import re
+                m = re.search(r"(\d+)$", str(last))
+                if m:
+                    n = int(m.group(1)) + 1
+                    return f"{prefix}{n:03d}"
+            return f"{prefix}001"
+        except Exception:
+            return ""
+
+    def _refresh_wo_no_placeholder(self):
+        try:
+            cand = self._generate_next_wo_no()
+            if cand:
+                self.ed_wo.setPlaceholderText(cand)
+        except Exception:
+            pass
+
+    def _on_wo_no_finished(self):
+        # if user left WO No empty, auto-fill generated one
+        try:
+            if not self.ed_wo.text().strip():
+                cand = self._generate_next_wo_no()
+                if cand:
+                    self.ed_wo.setText(cand)
+        except Exception:
+            pass
+
+    def _on_start_changed(self, qdate):
+        # ensure deadline is not earlier than start
+        try:
+            start_dt = qdate.toPython()
+            end_dt = self.de_end.date().toPython()
+            if end_dt < start_dt:
+                self.de_end.setDate(qdate)
+        except Exception:
+            pass
+
+    def _refresh_status(self):
+        try:
+            start = self.de_start.date().toString("yyyy-MM-dd")
+            end = self.de_end.date().toString("yyyy-MM-dd")
+            status = self._auto_status_fn(start, end)
+        except Exception:
+            status = "PLANNED"
+        self.ed_status.setText(status)
 
 # ---------------- Item kéo thả ----------------
 class BarItem(QObject, QGraphicsRectItem):
@@ -132,13 +218,21 @@ class BarItem(QObject, QGraphicsRectItem):
         self._recalc_rect()
 
     # ----- geometry -----
-    def set_day_w(self, w: float): self._day_w = float(w); self._recalc_rect()
-    def set_row_y(self, y: float): self._row_y = y; self._recalc_rect()
+    def set_day_w(self, w: float):
+        self._day_w = float(w)
+        self._recalc_rect()
+
+    def set_row_y(self, y: float):
+        self._row_y = y
+        self._recalc_rect()
 
     def _recalc_rect(self):
-        xs = self._left_w + (self._start - self._origin).days * self._day_w
-        xe = self._left_w + (self._end   - self._origin).days * self._day_w + self._day_w
-        super().setRect(QRectF(xs, self._row_y + (ROW_H-BAR_H)/2, max(6, xe - xs), BAR_H))
+        xs = (self._start - self._origin).days * self._day_w
+        xe = xs + ((self._end - self._start).days + 1) * self._day_w
+        super().setRect(QRectF(xs,
+                               self._row_y + (ROW_H-BAR_H)/2,
+                               max(6, xe - xs),
+                               BAR_H))
         # căn giữa nhãn
         br = self._label.boundingRect()
         cx = self.rect().center().x() - br.width()/2
@@ -146,22 +240,31 @@ class BarItem(QObject, QGraphicsRectItem):
         self._label.setPos(cx, cy)
 
     def _date_at_x(self, x: float) -> date:
-        return self._origin + timedelta(days=int(round((x - self._left_w) / self._day_w)))
+        return self._origin + timedelta(days=int(round(x / self._day_w)))
 
     # ----- hints -----
     def _ensure_hints(self):
-        if self._hS_tx: return
+        if self._hS_tx:
+            return
         sc = self.scene()
-        if not sc: return
+        if not sc:
+            return
         f = QFont(); f.setPointSizeF(8.5); f.setBold(True)
 
-        self._hS_tx = QGraphicsTextItem(""); self._hS_tx.setFont(f); self._hS_tx.setDefaultTextColor(QColor(20,20,20))
+        self._hS_tx = QGraphicsTextItem("")
+        self._hS_tx.setFont(f)
+        self._hS_tx.setDefaultTextColor(QColor(20,20,20))
         self._hS_bg = QGraphicsRectItem()
-        self._hE_tx = QGraphicsTextItem(""); self._hE_tx.setFont(f); self._hE_tx.setDefaultTextColor(QColor(20,20,20))
+
+        self._hE_tx = QGraphicsTextItem("")
+        self._hE_tx.setFont(f)
+        self._hE_tx.setDefaultTextColor(QColor(20,20,20))
         self._hE_bg = QGraphicsRectItem()
 
         for it in (self._hS_bg, self._hS_tx, self._hE_bg, self._hE_tx):
-            it.setZValue(10); sc.addItem(it); it.setVisible(False)
+            it.setZValue(10)
+            sc.addItem(it)
+            it.setVisible(False)
 
         for bg in (self._hS_bg, self._hE_bg):
             bg.setBrush(QBrush(QColor(255,255,255)))
@@ -171,29 +274,37 @@ class BarItem(QObject, QGraphicsRectItem):
         tx_item.setPlainText(text)
         br = tx_item.boundingRect()
         pad = 4
-        w = br.width() + 2*pad; h = br.height() + 2*pad
+        w = br.width() + 2*pad
+        h = br.height() + 2*pad
         # đặt lên trên tên công việc: cao hơn ~30px
         y = self.rect().top() - 30.0
-        # chặn khỏi vượt biên
+
         sc = self.scene().sceneRect() if self.scene() else QRectF(0,0,1e6,1e6)
         x = max(sc.left()+2, min(x_center - w/2, sc.right()-w-2))
-        bg_item.setRect(QRectF(x, y, w, h)); tx_item.setPos(x+pad, y+pad)
-        bg_item.setVisible(True); tx_item.setVisible(True)
+
+        bg_item.setRect(QRectF(x, y, w, h))
+        tx_item.setPos(x+pad, y+pad)
+
+        bg_item.setVisible(True)
+        tx_item.setVisible(True)
 
     def _hide_hints(self):
         for it in (self._hS_bg, self._hS_tx, self._hE_bg, self._hE_tx):
-            if it: it.setVisible(False)
+            if it:
+                it.setVisible(False)
 
     def _update_drag_hints(self):
         self._ensure_hints()
         r = self.rect()
         s = self._date_at_x(r.left()).strftime("%Y-%m-%d")
         e = self._date_at_x(r.right()-self._day_w).strftime("%Y-%m-%d")
+
         if self._drag_mode in ('left', 'move'):
             self._place_hint(self._hS_tx, self._hS_bg, r.left(), s)
         else:
             if self._hS_tx: self._hS_tx.setVisible(False)
             if self._hS_bg: self._hS_bg.setVisible(False)
+
         if self._drag_mode in ('right', 'move'):
             self._place_hint(self._hE_tx, self._hE_bg, r.right(), e)
         else:
@@ -202,12 +313,19 @@ class BarItem(QObject, QGraphicsRectItem):
 
     # ----- events -----
     def hoverMoveEvent(self, e):
-        if not self._edit_enabled(): self.setCursor(QCursor(Qt.ArrowCursor)); return
-        r = self.rect(); x = e.pos().x()
-        self.setCursor(QCursor(Qt.SizeHorCursor if abs(x-r.left())<=HANDLE_W or abs(x-r.right())<=HANDLE_W else Qt.SizeAllCursor))
+        if not self._edit_enabled():
+            self.setCursor(QCursor(Qt.ArrowCursor))
+            return
+        r = self.rect()
+        x = e.pos().x()
+        if abs(x-r.left()) <= HANDLE_W or abs(x-r.right()) <= HANDLE_W:
+            self.setCursor(QCursor(Qt.SizeHorCursor))
+        else:
+            self.setCursor(QCursor(Qt.SizeAllCursor))
 
     def paint(self, p: QPainter, option, widget=None):
-        p.setPen(self._pen); p.setBrush(self._brush)
+        p.setPen(self._pen)
+        p.setBrush(self._brush)
         p.drawRoundedRect(self.rect(), 4, 4)
         # highlight nửa trên
         gloss = QBrush(QColor(255,255,255,60))
@@ -219,40 +337,91 @@ class BarItem(QObject, QGraphicsRectItem):
         p.drawRect(QRectF(r.right()-HANDLE_W+1, r.top()+5, HANDLE_W, BAR_H-10))
 
     def mousePressEvent(self, e):
-        if not self._edit_enabled(): return
-        r = self.rect(); x = e.pos().x()
-        self._drag_mode = 'left' if abs(x-r.left())<=HANDLE_W else ('right' if abs(x-r.right())<=HANDLE_W else 'move')
-        self._drag_start_x = e.scenePos().x(); self._orig_rect = QRectF(self.rect())
+        if not self._edit_enabled():
+            return
+        r = self.rect()
+        x = e.pos().x()
+        if abs(x-r.left()) <= HANDLE_W:
+            self._drag_mode = 'left'
+        elif abs(x-r.right()) <= HANDLE_W:
+            self._drag_mode = 'right'
+        else:
+            self._drag_mode = 'move'
+        self._drag_start_x = e.scenePos().x()
+        self._orig_rect = QRectF(self.rect())
         self._update_drag_hints()
 
     def mouseMoveEvent(self, e):
-        if not self._edit_enabled() or not self._drag_mode: return
-        dx = e.scenePos().x() - self._drag_start_x; r = QRectF(self._orig_rect)
+        if not self._edit_enabled() or not self._drag_mode:
+            return
+        dx = e.scenePos().x() - self._drag_start_x
+        r = QRectF(self._orig_rect)
+
         if self._drag_mode == 'left':
-            nl = min(r.right()-self._day_w, r.left()+dx); r.setLeft(max(self._left_w, nl))
+            nl = min(r.right()-self._day_w, r.left()+dx)
+            r.setLeft(max(self._left_w, nl))
         elif self._drag_mode == 'right':
-            nr = max(r.left()+self._day_w, r.right()+dx); r.setRight(nr)
-        else:
+            nr = max(r.left()+self._day_w, r.right()+dx)
+            r.setRight(nr)
+        else:  # move
             r.moveLeft(max(self._left_w, r.left()+dx))
+
         self.setRect(r)
         self._update_drag_hints()
 
     def mouseReleaseEvent(self, e):
-        if not self._edit_enabled() or not self._drag_mode: return
+        if not self._edit_enabled() or not self._drag_mode:
+            return
         r = self.rect()
-        s = self._date_at_x(r.left()); e_ = self._date_at_x(r.right()-self._day_w)
-        if e_ < s: e_ = s
+        s = self._date_at_x(r.left())
+        e_ = self._date_at_x(r.right()-self._day_w)
+        if e_ < s:
+            e_ = s
         self._start, self._end = s, e_
         self.changed.emit(self.wo_id, s.strftime("%Y-%m-%d"), e_.strftime("%Y-%m-%d"))
         self._drag_mode = None
         self._hide_hints()
 
 class TimelineView(QGraphicsView):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+    def _edit_mode(self) -> bool:
+        """Lấy cờ _edit_mode từ TimelineWidget cha."""
+        p = self.parent()
+        return bool(getattr(p, "_edit_mode", False))
+
     def wheelEvent(self, e):
+        # giữ lại zoom ngang bằng Ctrl + lăn chuột nếu bạn cần
         if e.modifiers() & Qt.ControlModifier:
-            self.scale(1.1 if e.angleDelta().y()>0 else 0.9, 1.0); e.accept()
+            self.scale(1.1 if e.angleDelta().y() > 0 else 0.9, 1.0)
+            e.accept()
         else:
             super().wheelEvent(e)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            item = self.itemAt(ev.pos())
+            is_bar = False
+            if item is not None:
+                it = item
+                while it is not None:
+                    if hasattr(it, "wo_id"):
+                        is_bar = True
+                        break
+                    it = it.parentItem()
+            if is_bar and self._edit_mode():
+                self.setDragMode(QGraphicsView.NoDrag)
+            else:
+                self.setDragMode(QGraphicsView.ScrollHandDrag)
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        super().mouseReleaseEvent(ev)
+        if self._edit_mode():
+            self.setDragMode(QGraphicsView.NoDrag)
+        else:
+            self.setDragMode(QGraphicsView.ScrollHandDrag)
 
 # ---------------- Widget chính ----------------
 class TimelineWidget(QWidget):
@@ -286,13 +455,16 @@ class TimelineWidget(QWidget):
         self.de_to.setDate(QDate.currentDate().addDays(56))
         for w in (QLabel("Nhà SX:"), self.cb_factory, QLabel("Từ:"), self.de_from, QLabel("Đến:"), self.de_to):
             filters.addWidget(w)
+        self.btn_clear = QPushButton("Xóa lọc")
+        self.btn_clear.setVisible(False)
+        self.btn_clear.clicked.connect(self._clear_filters)
+        filters.addWidget(self.btn_clear)
 
         buttons = QHBoxLayout(); buttons.setSpacing(8)
         self.btn_toggle = QPushButton("Xem Timeline"); self.btn_toggle.clicked.connect(self._toggle_mode)
-        self.btn_edit   = QPushButton("Chỉnh sửa"); self.btn_edit.setCheckable(True); self.btn_edit.clicked.connect(self._on_edit_clicked); self.btn_edit.setVisible(False)
         self.btn_add    = QPushButton("Thêm công việc"); self.btn_add.clicked.connect(self._add_work); self.btn_add.setVisible(True)
-        self.btn_clear  = QPushButton("Xóa lọc"); self.btn_clear.setVisible(False); self.btn_clear.clicked.connect(self._clear_filters)
-        for w in (self.btn_toggle, self.btn_edit, self.btn_add, self.btn_clear):
+        self.btn_edit   = QPushButton("Chỉnh sửa"); self.btn_edit.setCheckable(True); self.btn_edit.clicked.connect(self._on_edit_clicked); self.btn_edit.setVisible(False)
+        for w in (self.btn_toggle, self.btn_add, self.btn_edit):
             w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed); buttons.addWidget(w)
 
         bar.addLayout(filters); bar.addStretch(1); bar.addLayout(buttons)
@@ -321,15 +493,64 @@ class TimelineWidget(QWidget):
         self.tbl.customContextMenuRequested.connect(self._on_tbl_menu)
         lay_t.addWidget(self.tbl, 1); self.stack.addWidget(page_tbl)
 
-        # timeline
-        page_tl = QWidget(); lay_g = QVBoxLayout(page_tl)
-        self.view = TimelineView(self); self.view.setRenderHint(QPainter.Antialiasing, True)
-        self.view.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.view.setBackgroundBrush(QColor(255,255,255))
-        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
-        lay_g.addWidget(self.view, 1); self.stack.addWidget(page_tl)
+        # --- PAGE 2: TIMELINE ---
+        page_tl = QWidget()
+        lay_g = QVBoxLayout(page_tl)
+        lay_g.setContentsMargins(0, 0, 0, 0)
+
+        # view trái: cột tên cố định
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+
+        self.view_left = QGraphicsView(self)
+        self.view_left.setRenderHint(QPainter.Antialiasing, True)
+        self.view_left.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.view_left.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.view_left.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view_left.setBackgroundBrush(QColor(245, 245, 245))
+        self.view_left.setFixedWidth(LEFT_W + 1)
+
+        # view phải: timeline (kéo ngang)
+        self.view_right = TimelineView(self)
+        self.view_right.setRenderHint(QPainter.Antialiasing, True)
+        self.view_right.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.view_right.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view_right.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view_right.setBackgroundBrush(QColor(255, 255, 255))
+        self.view_right.setDragMode(QGraphicsView.ScrollHandDrag)
+
+        # đồng bộ scroll dọc
+        self.view_right.verticalScrollBar().valueChanged.connect(
+            self.view_left.verticalScrollBar().setValue
+        )
+        self.view_left.verticalScrollBar().valueChanged.connect(
+            self.view_right.verticalScrollBar().setValue
+        )
+
+        # cập nhật nút "Hôm nay" khi kéo ngang
+        self.view_right.horizontalScrollBar().valueChanged.connect(
+            self._update_today_button
+        )
+
+        row.addWidget(self.view_left)
+        row.addWidget(self.view_right, 1)
+        lay_g.addLayout(row, 1)
+        self.stack.addWidget(page_tl)
+
+        # nút "⟲ Hôm nay" nổi trên header timeline (cùng hàng với tháng/ngày)
+        self.btn_today = QPushButton("⟲ Hôm nay", self)
+        self.btn_today.setVisible(False)
+        self.btn_today.setCursor(Qt.PointingHandCursor)
+        self.btn_today.setStyleSheet(
+            "QPushButton{background:rgba(248,250,252,230);"
+            "border:1px solid #ef4444;color:#ef4444;"
+            "padding:2px 6px;border-radius:4px;font-weight:600;}"
+        )
+        # trong viewport timeline, lệch nhẹ sang phải – nằm dưới hàng tháng/ngày
+        self.btn_today.clicked.connect(self._scroll_to_today)
+
+        self._update_clear_filter_button()
 
         try: BUS.data_changed.connect(self._on_bus)
         except Exception: pass
@@ -370,21 +591,55 @@ class TimelineWidget(QWidget):
             pass
 
     def _add_work(self):
-        dlg = AddWorkOrderDialog(self.db, self)
+        dlg = AddWorkOrderDialog(self.db, self, auto_status_fn=self._auto_status_for)
         if not dlg.exec(): return
         v = dlg.values()
         if not v["product_id"] or not v["factory_id"]:
             QMessageBox.warning(self, "Thiếu dữ liệu", "Chọn sản phẩm và nhà sản xuất."); return
+        # --- WO No auto nếu user để trống ---
+        if not v.get("wo_no"):
+            try:
+                v["wo_no"] = self._generate_next_wo_no(v.get("start"))
+            except Exception:
+                v["wo_no"] = ""
+
+        # --- Status auto theo ngày hiện tại + start/end ---
+        try:
+            v["status"] = self._auto_status_for(v.get("start"), v.get("end"))
+        except Exception:
+            v["status"] = v.get("status") or "PLANNED"
 
         sql = """
             INSERT INTO dbo.work_orders(wo_no, product_id, factory_id, planned_qty, planned_start, planned_end, status)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """
-        self.db.execute(sql, [v["wo_no"] or None, int(v["product_id"]), int(v["factory_id"]), v["qty"], v["start"], v["end"], v["status"]])
-        BUS.data_changed.emit("work_orders","insert",[-1],{"planned_start":v["start"],"planned_end":v["end"]})
+        # WO No must not be NULL anymore
+        self.db.execute(sql, [v["wo_no"], int(v["product_id"]), int(v["factory_id"]), v["qty"], v["start"], v["end"], v["status"]])
+
+        # --- cập nhật kế hoạch sản xuất của sản phẩm (an toàn) ---
+        try:
+            if hasattr(self.db, 'try_update_product_plan_qty'):
+                try:
+                    self.db.try_update_product_plan_qty(int(v["product_id"]))
+                except Exception as e:
+                    print("WARN try_update_product_plan_qty:", e)
+        except Exception:
+            pass
+
+        # thông báo các tab khác
+        try:
+            BUS.data_changed.emit("work_orders", "insert", [], v)
+        except Exception as e:
+            print("BUS EMIT ERROR (work_orders):", e)
+        try:
+            BUS.data_changed.emit("products", "plan_recalc", [int(v.get("product_id") or 0)], {})
+        except Exception as e:
+            print("BUS EMIT ERROR (products):", e)
+
         self.reload()
         # nếu đang timeline -> vẽ lại
-        if self.stack.currentIndex()==1: self._draw_timeline()
+        if self.stack.currentIndex() == 1:
+            self._draw_timeline()
 
     def _on_tbl_menu(self, pos):
         row = self.tbl.indexAt(pos).row()
@@ -395,6 +650,58 @@ class TimelineWidget(QWidget):
         if a == act_dead:
             self._table_double_clicked()  # tái dùng dialog deadline có sẵn
 
+    # ========== HELPER: WO NO ==========
+    def _generate_next_wo_no(self, start_iso: str | None) -> str:
+        """
+        WO + yyyy + mm + dd + [01..99] tăng dần, đảm bảo không trùng trong work_orders.
+        start_iso: 'YYYY-MM-DD' hoặc None -> dùng hôm nay.
+        """
+        if start_iso:
+            try:
+                d = datetime.strptime(start_iso, "%Y-%m-%d").date()
+            except Exception:
+                d = date.today()
+        else:
+            d = date.today()
+
+        prefix = f"WO{d.year}{d.month:02d}{d.day:02d}"
+
+        rows = self.db.query(
+            "SELECT wo_no FROM dbo.work_orders WHERE wo_no LIKE ?",
+            [prefix + "%"],
+        )
+        used = {r["wo_no"] for r in rows if r.get("wo_no")}
+
+        for i in range(1, 100):
+            code = f"{prefix}{i:02d}"
+            if code not in used:
+                return code
+        return prefix + "99"
+
+    # ========== HELPER: STATUS AUTO ==========
+    def _auto_status_for(self, start_iso: str | None, end_iso: str | None) -> str:
+        """
+        PLANNED / IN_PROGRESS / LATE theo hôm nay so với start/end.
+        """
+        today = date.today()
+        try:
+            sd = datetime.strptime(start_iso, "%Y-%m-%d").date() if start_iso else today
+        except Exception:
+            sd = today
+        try:
+            ed = datetime.strptime(end_iso, "%Y-%m-%d").date() if end_iso else sd
+        except Exception:
+            ed = sd
+
+        if today < sd:
+            status = "PLANNED"
+        elif today > ed:
+            status = "LATE"
+        else:
+            status = "IN_PROGRESS"
+
+        return status
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if getattr(self, "stack", None) and self.stack.currentIndex()==1:
@@ -402,11 +709,7 @@ class TimelineWidget(QWidget):
 
     def _on_filter_changed(self, *args):
         self.reload()
-        self.btn_clear.setVisible(
-            self.cb_factory.currentIndex()!=0 or
-            self.de_from.date()!=self._def_from or
-            self.de_to.date()!=self._def_to
-        )
+        self._update_clear_filter_button()
         if self.stack.currentIndex()==1:
             self._draw_timeline()
 
@@ -416,7 +719,28 @@ class TimelineWidget(QWidget):
         self.de_from.setDate(self._def_from)
         self.de_to.setDate(self._def_to)
         self.reload()
-        self.btn_clear.setVisible(False)
+        self._update_clear_filter_button()
+
+    def _update_clear_filter_button(self):
+        if not hasattr(self, "btn_clear"):  # pragma: no cover
+            return
+
+        has_filter = (
+            self.cb_factory.currentIndex() != 0 or
+            self.de_from.date() != self._def_from or
+            self.de_to.date() != self._def_to
+        )
+
+        self.btn_clear.setVisible(has_filter)
+        if has_filter:
+            self.btn_clear.setStyleSheet(
+                "QPushButton{background:#fee2e2;color:#b91c1c;border:1px solid #b91c1c;"
+                "padding:2px 8px;border-radius:4px;font-weight:600;}"
+            )
+        else:
+            self.btn_clear.setStyleSheet(
+                "QPushButton{padding:2px 8px;border-radius:4px;}"
+            )
 
     # Data
     def _load_factories(self):
@@ -529,31 +853,89 @@ class TimelineWidget(QWidget):
         except Exception as err:
             QMessageBox.critical(self, "Lỗi", str(err))
 
-    # vẽ header + lưới + today
-    def _draw_header(self, scene: QGraphicsScene, fdate: date, total_days: int):
+    def _draw_header_right(self, scene: QGraphicsScene, fdate: date, total_days: int):
         DW = self._day_w
-        pen_grid = QPen(QColor(180,180,180))
-        scene.addRect(0, 0, LEFT_W, HEAD_H1+HEAD_H2, QPen(Qt.NoPen), QBrush(QColor(245,245,245)))
-        end = fdate + timedelta(days=total_days-1)
+        pen_day = QPen(QColor(203, 213, 225))      # vạch mỏng từng ngày
+        pen_month = QPen(QColor(100, 116, 139))    # vạch đậm cuối tháng
+        pen_month.setWidth(2)
+
+        end = fdate + timedelta(days=total_days - 1)
         cur = fdate
-        bold = QFont(); bold.setBold(True)
+        bold = QFont()
+        bold.setBold(True)
+
+        # tô nền cột "Hôm nay" (nếu nằm trong range) – xanh nhạt, full chiều cao
+        today = date.today()
+        today_x = None
+        if fdate <= today <= end:
+            today_x = (today - fdate).days * DW
+            rect_today = scene.addRect(
+                today_x,
+                0,
+                DW,
+                HEAD_H1 + HEAD_H2 + 100000,
+                QPen(Qt.NoPen),
+                QBrush(QColor(16, 185, 129, 45))  # xanh nhẹ có alpha
+            )
+            rect_today.setZValue(2)
+
         while cur <= end:
             month_start = date(cur.year, cur.month, 1)
-            month_end = date(cur.year + (1 if cur.month==12 else 0),
-                             1 if cur.month==12 else cur.month+1, 1) - timedelta(days=1)
-            s = max(month_start, fdate); e = min(month_end, end)
-            t = scene.addText(s.strftime("%B %Y")); t.setFont(bold)
-            t.setPos(LEFT_W + (s - fdate).days*DW + 6, 2)
+            month_end = date(
+                cur.year + (1 if cur.month == 12 else 0),
+                1 if cur.month == 12 else cur.month + 1,
+                1
+            ) - timedelta(days=1)
+
+            s = max(month_start, fdate)
+            e = min(month_end, end)
+
+            # label tháng – đỏ
+            t = scene.addText(s.strftime("%B %Y"))
+            t.setFont(bold)
+            t.setDefaultTextColor(QColor(192, 0, 0))
+            t.setPos((s - fdate).days * DW + 6, 2)
+
+            # vạch dọc cuối tháng (đậm, full chiều cao)
+            x_month_end = ((e - fdate).days + 1) * DW
+            scene.addLine(
+                x_month_end,
+                0,
+                x_month_end,
+                HEAD_H1 + HEAD_H2 + 100000,
+                pen_month,
+            )
+
+            # vạch ngày (không gạch lên dải tháng)
             for d in range((e - s).days + 1):
-                x = LEFT_W + ((s - fdate).days + d)*DW
-                scene.addLine(x, 0, x, 100000, pen_grid)
-                scene.addText(str((s + timedelta(days=d)).day)).setPos(x+3, HEAD_H1+1)
+                x = ((s - fdate).days + d) * DW
+                scene.addLine(
+                    x,
+                    HEAD_H1,
+                    x,
+                    HEAD_H1 + HEAD_H2 + 100000,
+                    pen_day,
+                )
+                dd = scene.addText(str((s + timedelta(days=d)).day))
+                dd.setDefaultTextColor(QColor(55, 55, 55))
+                dd.setPos(x + 3, HEAD_H1 + 1)
+
             cur = e + timedelta(days=1)
-        today = date.today()
-        if fdate <= today <= end:
-            x = LEFT_W + (today - fdate).days*DW
-            scene.addLine(x, 0, x, 100000, QPen(QColor(0,160,0), 2))
-            tt = scene.addText("Hôm nay"); tt.setDefaultTextColor(QColor(0,160,0)); tt.setPos(x+4, 2)
+
+        # line + label "Hôm nay"
+        if today_x is not None:
+            line_today = scene.addLine(
+                today_x,
+                0,
+                today_x,
+                100000,
+                QPen(QColor(16, 185, 129), 2),
+            )
+            line_today.setZValue(3)
+            tt = scene.addText("Hôm nay")
+            tt.setDefaultTextColor(QColor(16, 185, 129))
+            tt.setPos(today_x + 4, 2)
+            tt.setZValue(3)
 
     def _group_by_factory(self) -> Dict[str, List[Dict]]:
         groups: Dict[str,List[Dict]] = {}
@@ -563,71 +945,253 @@ class TimelineWidget(QWidget):
         return groups
 
     def _draw_timeline(self):
-        scene = QGraphicsScene(self)
-        fdate = self.de_from.date().toPython()
-        tdate = self.de_to.date().toPython()
-        if fdate > tdate: fdate, tdate = tdate, fdate
+        sceneL = QGraphicsScene(self)   # trái: tên xưởng
+        sceneR = QGraphicsScene(self)   # phải: timeline
+
+        groups = self._group_by_factory()
+
+        # gom min/max deadline
+        all_starts = []
+        all_ends = []
+        for rows in groups.values():
+            for r in rows:
+                s = r.get("planned_start") or r.get("planned_end")
+                e = r.get("planned_end") or r.get("planned_start")
+                sd = self._as_date(s)
+                ed = self._as_date(e) or sd
+                if sd:
+                    all_starts.append(sd)
+                if ed:
+                    all_ends.append(ed)
+
+        today = date.today()
+        if all_starts and all_ends:
+            base_start = min(all_starts)
+            base_end = max(all_ends)
+        else:
+            base_start = base_end = today
+
+        def first_day_of_month(d: date) -> date:
+            return date(d.year, d.month, 1)
+
+        def prev_month_first(d: date) -> date:
+            if d.month == 1:
+                return date(d.year - 1, 12, 1)
+            return date(d.year, d.month - 1, 1)
+
+        def next_month_first(d: date) -> date:
+            if d.month == 12:
+                return date(d.year + 1, 1, 1)
+            return date(d.year, d.month + 1, 1)
+
+        def last_day_of_month(d: date) -> date:
+            return next_month_first(d) - timedelta(days=1)
+
+        # Giới hạn trái/phải = (min tháng bắt đầu - 1 tháng) .. (max tháng kết thúc + 1 tháng)
+        left_limit_date = prev_month_first(first_day_of_month(base_start))
+        right_limit_date = last_day_of_month(next_month_first(base_end))
+
+        fdate = left_limit_date
+        tdate = right_limit_date
+        if fdate > tdate:
+            fdate, tdate = tdate, fdate
+
+        # cập nhật 2 ô date edit cho đúng range thực tế
+        self.de_from.setDate(QDate(fdate.year, fdate.month, fdate.day))
+        self.de_to.setDate(QDate(tdate.year, tdate.month, tdate.day))
+
         total = max(1, (tdate - fdate).days + 1)
         self._origin = fdate
 
-        # tính day width để CHUẨN HÓA theo viewport
-        vpw = max(1, self.view.viewport().width() - LEFT_W - 40)
-        self._day_w = max(self._min_day_w, min(self._max_day_w, vpw / float(total)))
+        self._day_w = float(DAY_W)
 
-        self._draw_header(scene, fdate, total)
+        # header trái
+        sceneL.addRect(
+            0,
+            0,
+            LEFT_W,
+            HEAD_H1 + HEAD_H2,
+            QPen(Qt.NoPen),
+            QBrush(QColor(245, 245, 245)),
+        )
+        # header phải
+        self._draw_header_right(sceneR, fdate, total)
 
-        # thêm nền trống dưới header
-        scene.addRect(0, HEAD_H1+HEAD_H2, LEFT_W, TOP_GAP_ROWS*ROW_H,
-                      QPen(Qt.NoPen), QBrush(QColor(245,245,245)))
+        # khoảng trống trên các dòng
+        sceneL.addRect(
+            0,
+            HEAD_H1 + HEAD_H2,
+            LEFT_W,
+            TOP_GAP_ROWS * ROW_H,
+            QPen(Qt.NoPen),
+            QBrush(QColor(245, 245, 245)),
+        )
 
-        y = HEAD_H1 + HEAD_H2 + TOP_GAP_ROWS*ROW_H
-        groups = self._group_by_factory()
-        colors: Dict[str,QColor] = {}
+        y = HEAD_H1 + HEAD_H2 + TOP_GAP_ROWS * ROW_H
+        colors: Dict[str, QColor] = {}
         self._bar_items = []
 
         for fname, rows in groups.items():
             if fname not in colors:
-                base = len(colors) * 70 % 360; colors[fname] = QColor.fromHsv(base, 150, 210)
-            scene.addRect(0, y, LEFT_W, max(ROW_H, ROW_H*len(rows)),
-                          QPen(Qt.NoPen), QBrush(QColor(245,245,245)))
-            scene.addText(fname).setPos(8, y + 6)
+                base_h = (len(colors) * 70) % 360
+                colors[fname] = QColor.fromHsv(base_h, 150, 210)
+
+            sceneL.addRect(
+                0,
+                y,
+                LEFT_W,
+                max(ROW_H, ROW_H * len(rows)),
+                QPen(Qt.NoPen),
+                QBrush(QColor(245, 245, 245)),
+            )
+            txt_item = sceneL.addText(fname)
+            fnt = txt_item.font()
+            fnt.setBold(True)
+            txt_item.setFont(fnt)
+            txt_item.setDefaultTextColor(QColor(35, 35, 35))
+            txt_item.setPos(8, y + 6)
 
             for r in rows:
                 s = r.get("planned_start") or r.get("planned_end")
-                e = r.get("planned_end")   or r.get("planned_start")
+                e = r.get("planned_end") or r.get("planned_start")
                 sd = self._as_date(s) or fdate
                 ed = self._as_date(e) or sd
-                if ed < sd: ed = sd
+                if ed < sd:
+                    ed = sd
 
-                txt = f'{r.get("product_code","")} ({r.get("wo_no") or r.get("wo_id")})'
+                txt = f'{r.get("product_code", "")} ({r.get("wo_no") or r.get("wo_id")})'
+
                 bar = BarItem(
-                    int(r["wo_id"]), y, sd, ed, self._origin, colors[fname],
-                    day_w=self._day_w, left_w=LEFT_W, edit_enabled=lambda: self._edit_mode,
-                    label_text=txt
+                    int(r["wo_id"]),
+                    y,
+                    sd,
+                    ed,
+                    self._origin,
+                    colors[fname],
+                    day_w=self._day_w,
+                    left_w=LEFT_W,
+                    edit_enabled=lambda: self._edit_mode,
+                    label_text=txt,
                 )
                 bar.setAcceptHoverEvents(True)
                 bar.changed.connect(self._bar_changed)
-                scene.addItem(bar)
+                sceneR.addItem(bar)
                 self._bar_items.append(bar)
 
-                scene.addLine(0, y+ROW_H, LEFT_W + total*self._day_w, y+ROW_H, QPen(QColor(230,230,230)))
+                sceneR.addLine(
+                    0,
+                    y + ROW_H,
+                    total * self._day_w,
+                    y + ROW_H,
+                    QPen(QColor(230, 230, 230)),
+                )
                 y += ROW_H
+            y += ROW_H
 
-        width  = LEFT_W + total*self._day_w + 200
-        height = max(y + 40, HEAD_H1 + HEAD_H2 + TOP_GAP_ROWS*ROW_H + 200)
-        self.view.setScene(scene)
-        self.view.resetTransform()
-        self.view.setSceneRect(0, 0, width, height)
-        # nhìn vào góc trái-trên (header luôn thấy)
-        self.view.ensureVisible(QRectF(0, 0, min(width, LEFT_W + 28*self._day_w),
-                                      HEAD_H1 + HEAD_H2 + TOP_GAP_ROWS*ROW_H + ROW_H), 20, 20)
+        widthR = total * self._day_w + 200
+        height = max(
+            y + 40,
+            HEAD_H1 + HEAD_H2 + TOP_GAP_ROWS * ROW_H + 200,
+        )
 
-    def _bar_changed(self, wo_id: int, s: str, e: str):
+        self.view_left.setScene(sceneL)
+        self.view_right.setScene(sceneR)
+        self.view_left.resetTransform()
+        self.view_right.resetTransform()
+        self.view_left.setSceneRect(0, 0, LEFT_W, height)
+        self.view_right.setSceneRect(0, 0, widthR, height)
+
+        self.view_left.ensureVisible(
+            QRectF(0, 0, LEFT_W, HEAD_H1 + HEAD_H2 + ROW_H),
+            5,
+            5,
+        )
+        self.view_right.ensureVisible(
+            QRectF(0, 0, min(widthR, 28 * self._day_w), HEAD_H1 + HEAD_H2 + ROW_H),
+            20,
+            20,
+        )
+
+        # luôn để drag mode off để BarItem có thể xử lý sự kiện kéo
+        self.view_right.setDragMode(QGraphicsView.NoDrag)
+
+        # cập nhật nút "⟲ Hôm nay"
+        self._update_today_button()
+
+    # NOTE: removed auto-extend-on-scroll helpers (_maybe_extend_on_scroll/_shift_range)
+    # as requested. Implement explicit today-button helpers below.
+    def _reposition_today_button(self):
+        if not hasattr(self, "btn_today") or not hasattr(self, "view_right"):
+            return
+
+        rect = self.view_right.geometry()
+        if rect.width() <= 0:
+            return
+
+        btn_w = self.btn_today.width() or self.btn_today.sizeHint().width()
+        x = rect.left() + max(0, (rect.width() - btn_w) // 2)
+        y = rect.top() + 6
+        self.btn_today.move(int(x), int(y))
+        self.btn_today.raise_()
+
+    def _update_today_button(self, _=None):
+        if not hasattr(self, "btn_today") or not hasattr(self, "_origin"):
+            return
+
+        today = date.today()
+        x = (today - self._origin).days * self._day_w
+
+        sb = self.view_right.horizontalScrollBar()
+        v = sb.value()
+        w = self.view_right.viewport().width()
+
+        self._reposition_today_button()
+        visible = (v <= x <= v + w)
+        self.btn_today.setVisible(not visible)
+
+    def _scroll_to_today(self):
+        if not hasattr(self, "_origin"):
+            return
+
+        today = date.today()
+        x = (today - self._origin).days * self._day_w
+
+        sb = self.view_right.horizontalScrollBar()
+        w = self.view_right.viewport().width()
+        target = int(max(0, min(x - w / 2, sb.maximum())))
+        sb.setValue(target)
+        self._update_today_button()
+
+    def _bar_changed(self, wo_id: int, start_iso: str, end_iso: str):
+        """Gọi sau khi drag/resize xong để đồng bộ DB + bảng/timeline."""
         try:
-            self.db.update_work_order_dates(wo_id, s, e)
-            BUS.data_changed.emit("work_orders","upsert",[wo_id],{"planned_start":s,"planned_end":e})
+            status = self._auto_status_for(start_iso, end_iso)
+
+            self.db.execute(
+                """
+                UPDATE dbo.work_orders
+                SET planned_start = ?, planned_end = ?, status = ?
+                WHERE id = ?
+                """,
+                [start_iso, end_iso, status, wo_id],
+            )
+
+            try:
+                BUS.data_changed.emit(
+                    "work_orders",
+                    "update",
+                    [wo_id],
+                    {"planned_start": start_iso, "planned_end": end_iso, "status": status},
+                )
+            except Exception as e:
+                print("BUS work_orders update error:", e)
+
+            try:
+                self.reload()
+            except Exception as e:
+                print("Timeline reload error:", e)
         except Exception as err:
-            QMessageBox.critical(self, "Lỗi", str(err)); self.reload()
+            QMessageBox.critical(self, "Lỗi", str(err))
 
     def _on_bus(self, entity: str, action: str, ids: list, fields: dict):
         if entity in ("work_orders","products","factories"): self.reload()

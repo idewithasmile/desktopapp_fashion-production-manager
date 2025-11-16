@@ -28,6 +28,11 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._ui(); self._connect_db(); self._tabs();
+        # start timer to auto-update WO statuses when the day changes
+        try:
+            self._setup_wo_status_timer()
+        except Exception:
+            pass
         PREFS.changed.connect(self._on_pref_changed)
         BUS.data_changed.connect(self._on_data_changed)
         self.windowRescaled.connect(self._on_window_rescaled)
@@ -105,6 +110,48 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
 
+    def _setup_wo_status_timer(self):
+        # Runs every minute and triggers status update when the calendar day changes
+        from datetime import date
+        self._wo_status_last_day = date.today()
+        self._wo_status_timer = QTimer(self)
+        self._wo_status_timer.setInterval(60 * 1000)  # 1 minute
+        self._wo_status_timer.timeout.connect(self._check_wo_status_day_change)
+        self._wo_status_timer.start()
+
+    def _check_wo_status_day_change(self):
+        from datetime import date
+        today = date.today()
+        if today != getattr(self, '_wo_status_last_day', None):
+            self._wo_status_last_day = today
+            self._tick_wo_status()
+
+    def _tick_wo_status(self):
+        try:
+            if not getattr(self, 'db', None):
+                return
+            n = 0
+            try:
+                n = int(self.db.auto_update_work_order_statuses() or 0)
+            except Exception:
+                n = 0
+            if n:
+                # reload backlog and timeline if present
+                for name in ('tab_backlog', 'tab_timeline'):
+                    if hasattr(self, name):
+                        w = getattr(self, name)
+                        try:
+                            if hasattr(w, 'reload'):
+                                QTimer.singleShot(0, w.reload)
+                        except Exception:
+                            pass
+                try:
+                    self.statusBar().showMessage(f"Cập nhật trạng thái WO: {n}")
+                except Exception:
+                    pass
+        except Exception as e:
+            print('WO status timer failed:', e)
+
     def _pick_collection(self, title="Chọn bộ sưu tập"):
         cols = self.db.get_collections()
         if not cols:
@@ -161,6 +208,11 @@ class MainWindow(QMainWindow):
             import pyodbc
             cn = pyodbc.connect(cs); cn.close()
             self.db = DatabaseManager(cs)
+            # ensure WO statuses are up-to-date at startup
+            try:
+                self.db.auto_update_work_order_statuses()
+            except Exception:
+                pass
             self.statusBar().showMessage("Đã kết nối cơ sở dữ liệu")
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Kết nối CSDL thất bại: {e}")

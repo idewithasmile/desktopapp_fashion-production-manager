@@ -13,6 +13,20 @@ from db import DatabaseManager
 from products import ProductDialog
 from common import BUS
 
+# Lightweight QtySpin widget (proxy-compatible with existing code expecting a spin-like API)
+from PySide6.QtWidgets import QDoubleSpinBox
+class QtySpin(QDoubleSpinBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # reasonable defaults used elsewhere in the app
+        self.setRange(0, 10_000_000)
+        self.setDecimals(3)
+        self.setSingleStep(1)
+        self.setValue(100.0)
+
+    # QDoubleSpinBox already implements value()/setValue()/setRange()/setSingleStep()
+    # but having this named class in backlog.py makes it easy to import elsewhere.
+
 
 # ---------- Drag & Drop capable list ----------
 class ProductList(QListWidget):

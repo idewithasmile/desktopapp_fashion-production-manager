@@ -1337,6 +1337,61 @@ END
     def update_work_order_qty(self, wo_id: int, qty: float) -> None:
         self.execute("UPDATE dbo.work_orders SET planned_qty=? WHERE id=?", [qty, int(wo_id)])
 
+    def try_update_product_plan_qty(self, product_id: int):
+        """
+        Cập nhật cột planned_qty của products = tổng qty của tất cả work_orders cùng product_id.
+        Nếu DB chưa có cột này thì chỉ log cảnh báo, KHÔNG làm app crash.
+        """
+        sql = """
+        UPDATE p
+        SET planned_qty = ISNULL(q.total_qty, 0)
+        FROM dbo.products AS p
+        LEFT JOIN (
+            SELECT product_id, SUM(planned_qty) AS total_qty
+            FROM dbo.work_orders
+            GROUP BY product_id
+        ) AS q
+            ON q.product_id = p.id
+        WHERE p.id = ?
+        """
+        try:
+            self.execute(sql, [int(product_id)])
+        except Exception as e:
+            print("WARN planned_qty update failed:", e)
+
+    def auto_update_work_order_statuses(self) -> int:
+        """
+        Update work_orders.status based on current date.
+        Rules (evaluated in order):
+          - DONE: if planned_end <= today
+          - IN_PROGRESS: if planned_start <= today <= planned_end
+          - PLANNED: if planned_start > today
+          - LATE: if planned_end < today (and not DONE)
+
+        Returns number of rows affected.
+        """
+        cur = self._ensure_cursor()
+        # Use CAST(... AS date) to ignore time portion
+        sql = r"""
+        UPDATE dbo.work_orders
+        SET status = CASE
+            WHEN planned_end IS NOT NULL AND CAST(planned_end AS date) <= CAST(GETDATE() AS date) THEN 'DONE'
+            WHEN planned_start IS NOT NULL AND planned_end IS NOT NULL
+                 AND CAST(planned_start AS date) <= CAST(GETDATE() AS date)
+                 AND CAST(planned_end AS date) >= CAST(GETDATE() AS date) THEN 'IN_PROGRESS'
+            WHEN planned_start IS NOT NULL AND CAST(planned_start AS date) > CAST(GETDATE() AS date) THEN 'PLANNED'
+            WHEN planned_end IS NOT NULL AND CAST(planned_end AS date) < CAST(GETDATE() AS date) THEN 'LATE'
+            ELSE status
+        END
+        """
+        cur.execute(sql)
+        n = cur.rowcount if hasattr(cur, 'rowcount') else 0
+        try:
+            self.cnxn.commit()
+        except Exception:
+            pass
+        return int(n or 0)
+
     def dedupe_collections(self):
         sql = r"""
         ;WITH C AS (
