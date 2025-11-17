@@ -269,10 +269,63 @@ class FactoriesWidget(QWidget):
         try: return int(it.data(Qt.UserRole)) if it and it.data(Qt.UserRole) is not None else None
         except Exception: return None
 
+    # --- SEARCH: VN accent aware / accent insensitive ---
+    @staticmethod
+    def _vn_normalize(text: str) -> str:
+        import unicodedata
+        if not text:
+            return ""
+        text = unicodedata.normalize("NFD", text)
+        text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+        return text
+
+    @staticmethod
+    def _vn_has_accent(text: str) -> bool:
+        import unicodedata
+        if not text:
+            return False
+        norm = unicodedata.normalize("NFD", text)
+        return any(unicodedata.category(ch) == "Mn" for ch in norm)
+
+    def _filter_rows_vn(self, rows, kw: str):
+        """Nếu kw không dấu -> tìm không dấu; nếu kw có dấu -> tìm đúng theo kw."""
+        rows = list(rows or [])
+        if not kw:
+            return rows
+
+        def row_text(row):
+            if row is None:
+                return ""
+            try:
+                if hasattr(row, "values"):
+                    vals = [str(v or "") for v in row.values()]
+                else:
+                    vals = [str(v or "") for v in row]
+            except Exception:
+                vals = []
+                for col in ("factory_code", "factory_name", "code", "name"):
+                    try:
+                        vals.append(str(row[col] or ""))
+                    except Exception:
+                        continue
+            return " ".join(vals)
+
+        if self._vn_has_accent(kw):
+            key = kw.lower()
+            return [r for r in rows if key in row_text(r).lower()]
+
+        key = self._vn_normalize(kw).lower()
+        return [
+            r
+            for r in rows
+            if key in self._vn_normalize(row_text(r)).lower()
+        ]
+
     def reload(self):
         vpos = self.tbl.verticalScrollBar().value() if self.tbl and self.tbl.verticalScrollBar() else 0
         kw = (self.ed_search.text() or "").strip()
-        rows = self.db.list_factories_safe_with_suppliers(kw)
+        rows = self.db.list_factories_safe_with_suppliers("")
+        rows = self._filter_rows_vn(rows, kw)
         self.tbl.setRowCount(0)
         for r in (rows or []):
             rr = self.tbl.rowCount(); self.tbl.insertRow(rr)

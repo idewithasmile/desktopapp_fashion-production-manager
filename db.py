@@ -62,6 +62,35 @@ class DatabaseManager:
         if self.cnxn: self.cnxn.commit()
         return [dict(zip(cols, r)) for r in rows]
 
+    # --- SEARCH VN: accent-aware / accent-insensitive ---
+    @staticmethod
+    def _vn_has_accent(text: str) -> bool:
+        import unicodedata
+        if not text:
+            return False
+        norm = unicodedata.normalize("NFD", text)
+        return any(unicodedata.category(ch) == "Mn" for ch in norm)
+
+    @staticmethod
+    def _vn_like_clause(cols, kw):
+        """
+        Build a combined LIKE fragment that respects Vietnamese diacritics.
+        When keyword has accents → use default collation, otherwise fall back to CI_AI.
+        """
+        kw = (kw or "").strip()
+        if not kw:
+            return "", []
+
+        patt = f"%{kw}%"
+        if DatabaseManager._vn_has_accent(kw):
+            parts = [f"{c} LIKE ?" for c in cols]
+            params = [patt] * len(cols)
+        else:
+            parts = [f"{c} COLLATE Vietnamese_CI_AI LIKE ?" for c in cols]
+            params = [patt] * len(cols)
+
+        return " AND (" + " OR ".join(parts) + ")", params
+
     # --- ADD: check column existence ---
     def has_col(self, table: str, col: str) -> bool:
         try:
@@ -78,40 +107,37 @@ class DatabaseManager:
         has_email  = self.has_col("dbo.factories", "email")
         has_addr   = self.has_col("dbo.factories", "address")
         has_cp     = self.has_col("dbo.factories", "contact_person")
-        sel = ["id", "factory_code", "factory_name"]
-        if has_cp:   sel.append("contact_person")
-        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS contact_person")
-        if has_phone:sel.append("phone")
-        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS phone")
-        if has_email:sel.append("email")
-        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS email")
-        if has_addr: sel.append("address")
-        else:        sel.append("CAST(NULL AS NVARCHAR(1)) AS address")
-        base_sql = f"SELECT {', '.join(sel)} FROM dbo.factories"
-        params = []
-        if kw:
-            # Tìm không dấu: dùng COLLATE Vietnamese_CI_AI cho cả cột và tham số
-            where = [
-                "(factory_name COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)",
-                "(factory_code COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)",
-            ]
-            params += [f"%{kw}%", f"%{kw}%"]
-            if has_cp:
-                where.append("(ISNULL(contact_person,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
-                params.append(f"%{kw}%")
-            if has_phone:
-                where.append("(ISNULL(phone,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
-                params.append(f"%{kw}%")
-            if has_email:
-                where.append("(ISNULL(email,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
-                params.append(f"%{kw}%")
-            if has_addr:
-                where.append("(ISNULL(address,'') COLLATE Vietnamese_CI_AI) LIKE (? COLLATE Vietnamese_CI_AI)")
-                params.append(f"%{kw}%")
-            sql = f"{base_sql} WHERE {' OR '.join(where)} ORDER BY id DESC"
-        else:
-            sql = f"{base_sql} ORDER BY id DESC"
-        facs = self.query(sql, params) or []
+        sel = [
+            "f.id",
+            "f.factory_code",
+            "f.factory_name",
+            ("f.contact_person" if has_cp else "CAST(NULL AS NVARCHAR(1)) AS contact_person"),
+            ("f.phone" if has_phone else "CAST(NULL AS NVARCHAR(1)) AS phone"),
+            ("f.email" if has_email else "CAST(NULL AS NVARCHAR(1)) AS email"),
+            ("f.address" if has_addr else "CAST(NULL AS NVARCHAR(1)) AS address"),
+        ]
+        sql_parts = [
+            f"SELECT {', '.join(sel)}",
+            "FROM dbo.factories f",
+        ]
+        where = ["1=1"]
+        args: list[str] = []
+        cols = ["f.factory_code", "f.factory_name"]
+        if has_cp:
+            cols.append("f.contact_person")
+        if has_phone:
+            cols.append("f.phone")
+        if has_email:
+            cols.append("f.email")
+        if has_addr:
+            cols.append("f.address")
+        frag, params = self._vn_like_clause(cols, kw)
+        if frag:
+            where.append(frag[5:])
+            args.extend(params)
+        sql_parts.append("WHERE " + " AND ".join(where))
+        sql_parts.append("ORDER BY f.id DESC")
+        facs = self.query("\n".join(sql_parts), args) or []
         # suppliers map
         suppliers_map = {}
         try:
@@ -190,26 +216,31 @@ END
         has_email  = self.has_col("dbo.suppliers", "email")
         has_addr   = self.has_col("dbo.suppliers", "address")
         sel_cols = [
-            "id", "supplier_code", "supplier_name",
-            ("phone"   if has_phone else "CAST(NULL AS NVARCHAR(1)) AS phone"),
-            ("email"   if has_email else "CAST(NULL AS NVARCHAR(1)) AS email"),
-            ("address" if has_addr  else "CAST(NULL AS NVARCHAR(1)) AS address"),
+            "s.id", "s.supplier_code", "s.supplier_name",
+            ("s.phone"   if has_phone else "CAST(NULL AS NVARCHAR(1)) AS phone"),
+            ("s.email"   if has_email else "CAST(NULL AS NVARCHAR(1)) AS email"),
+            ("s.address" if has_addr  else "CAST(NULL AS NVARCHAR(1)) AS address"),
         ]
-        base_sql = f"SELECT {', '.join(sel_cols)} FROM dbo.suppliers"
+        sql_parts = [
+            f"SELECT {', '.join(sel_cols)}",
+            "FROM dbo.suppliers s",
+        ]
+        where = ["1=1"]
         params: list[str] = []
-        if kw:
-            where = ["supplier_name LIKE ?", "supplier_code LIKE ?"]
-            params.extend([f"%{kw}%", f"%{kw}%"])
-            if has_phone:
-                where.append("ISNULL(phone,'') LIKE ?");  params.append(f"%{kw}%")
-            if has_email:
-                where.append("ISNULL(email,'') LIKE ?");  params.append(f"%{kw}%")
-            if has_addr:
-                where.append("ISNULL(address,'') LIKE ?"); params.append(f"%{kw}%")
-            sql = f"{base_sql} WHERE {' OR '.join(where)} ORDER BY id DESC"
-        else:
-            sql = f"{base_sql} ORDER BY id DESC"
-        return self.query(sql, params)
+        cols = ["s.supplier_code", "s.supplier_name"]
+        if has_phone:
+            cols.append("s.phone")
+        if has_email:
+            cols.append("s.email")
+        if has_addr:
+            cols.append("s.address")
+        frag, extra = self._vn_like_clause(cols, kw)
+        if frag:
+            where.append(frag[5:])
+            params.extend(extra)
+        sql_parts.append("WHERE " + " AND ".join(where))
+        sql_parts.append("ORDER BY s.id DESC")
+        return self.query("\n".join(sql_parts), params)
 
     # --- ADD: safe supplier by id (never references missing columns) ---
     def get_supplier_by_id_safe(self, supplier_id: int):
@@ -1574,10 +1605,19 @@ END
             sql.append("LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id")
 
         where, args = ["1=1"], []
-        if kw and kw.strip():
-            like = f"%{kw.strip()}%"
-            where.append("(p.product_code LIKE ? OR p.product_name LIKE ? OR p.sku LIKE ?)")
-            args += [like, like, like]
+        frag, kw_params = self._vn_like_clause(
+            [
+                "p.product_code",
+                "p.product_name",
+                "p.sku",
+                "c.name",
+                "sp.name",
+            ],
+            kw,
+        )
+        if frag:
+            where.append(frag[5:])
+            args.extend(kw_params)
         if status:
             where.append("p.status = ?"); args.append(status)
         if coll_id:
