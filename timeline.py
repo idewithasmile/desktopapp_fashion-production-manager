@@ -397,7 +397,7 @@ class BarItem(QObject, QGraphicsRectItem):
                         direction = -1
                     elif view_pos.x() > view.viewport().width() - margin:
                         direction = 1
-            tw.request_drag_scroll(direction)
+            tw.request_drag_scroll(direction, accel=True)
 
         super().mouseMoveEvent(e)
 
@@ -416,7 +416,7 @@ class BarItem(QObject, QGraphicsRectItem):
 
         tw = self._timeline_widget()
         if tw:
-            tw.request_drag_scroll(0)
+            tw.request_drag_scroll(0, accel=False)
 
         super().mouseReleaseEvent(e)
 
@@ -481,6 +481,8 @@ class TimelineWidget(QWidget):
         self._build_ui()
         self._is_timeline_page = True
         self._drag_scroll_dir = 0
+        self._drag_scroll_ticks = 0
+        self._drag_scroll_accel = False
         self._drag_scroll_timer = QTimer(self)
         self._drag_scroll_timer.setInterval(25)
         self._drag_scroll_timer.timeout.connect(self._on_drag_scroll_tick)
@@ -1261,13 +1263,17 @@ class TimelineWidget(QWidget):
         sb.setValue(target)
         self._update_today_button()
 
-    def request_drag_scroll(self, direction: int):
+    def request_drag_scroll(self, direction: int, accel: bool = False):
         direction = -1 if direction < 0 else (1 if direction > 0 else 0)
-        if direction == self._drag_scroll_dir:
-            return
-        self._drag_scroll_dir = direction
 
-        if self._drag_scroll_dir == 0:
+        if direction == self._drag_scroll_dir and accel == self._drag_scroll_accel:
+            return
+
+        self._drag_scroll_dir = direction
+        self._drag_scroll_accel = accel
+        self._drag_scroll_ticks = 0
+
+        if direction == 0:
             self._drag_scroll_timer.stop()
         else:
             if not self._drag_scroll_timer.isActive():
@@ -1287,7 +1293,17 @@ class TimelineWidget(QWidget):
             self._drag_scroll_timer.stop()
             return
 
-        step = 4
+        if self._drag_scroll_accel:
+            self._drag_scroll_ticks += 1
+            min_step = 2
+            max_step = 18
+            t_norm = min(1.0, self._drag_scroll_ticks / 60.0)
+            step = int(min_step + (max_step - min_step) * t_norm)
+            if step < min_step:
+                step = min_step
+        else:
+            step = 4
+
         new_val = sb.value() + step * self._drag_scroll_dir
         new_val = max(sb.minimum(), min(sb.maximum(), new_val))
         if new_val == sb.value():

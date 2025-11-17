@@ -819,8 +819,14 @@ END
                 p.sprint_id, sp.name AS sprint_name,
                 img.thumb AS thumb,
                 f.factory_name, f.phone AS factory_phone, f.email AS factory_email, f.address AS factory_address,
-                p.created_at, p.updated_at
+                p.created_at, p.updated_at,
+                ISNULL(wo_planned.total_qty, 0) AS planned_qty
             FROM dbo.products p
+            OUTER APPLY (
+                SELECT SUM(w.qty) AS total_qty
+                FROM dbo.work_orders w
+                WHERE w.product_id = p.id
+            ) AS wo_planned
             LEFT JOIN dbo.collections c ON c.id = p.collection_id
             LEFT JOIN dbo.sprints sp     ON sp.id = p.sprint_id
             LEFT JOIN dbo.factories f    ON f.id = p.factory_id
@@ -1519,7 +1525,6 @@ END
     ) -> list[dict]:
         has_prog    = self._obj_exists("dbo.v_products_with_progress")
         has_mf      = self._obj_exists("dbo.v_product_main_fabric")
-        has_wo      = self._obj_exists("dbo.v_work_orders")
         has_pf      = self._col_exists("dbo.products", "factory_id")
         has_created = self._col_exists("dbo.products", "created_at")
         has_updated = self._col_exists("dbo.products", "updated_at")
@@ -1544,11 +1549,8 @@ END
         sel += [
             ("mf.material_name AS main_fabric" if has_mf else "NULL AS main_fabric"),
             ("mf.fabric_supplier_name" if has_mf else "NULL AS fabric_supplier_name"),
-            ("wo.planned_qty" if has_wo else "NULL AS planned_qty"),
-            ("COALESCE(wo.factory_name, fprod.factory_name) AS factory_name" if (has_wo and has_pf)
-             else "wo.factory_name AS factory_name" if has_wo
-             else "fprod.factory_name AS factory_name" if has_pf
-             else "NULL AS factory_name"),
+            "CAST(ISNULL(wo_planned.total_qty,0) AS INT) AS planned_qty",
+            ("fprod.factory_name AS factory_name" if has_pf else "NULL AS factory_name"),
             ("p.created_at" if has_created else "NULL AS created_at"),
             ("p.updated_at" if has_updated else "NULL AS updated_at"),
         ]
@@ -1556,6 +1558,11 @@ END
         sql = [
             f"SELECT TOP ({int(limit)}) " + ", ".join(sel),
             "FROM dbo.products p",
+            "OUTER APPLY (",
+            "  SELECT SUM(CAST(w.planned_qty AS BIGINT)) AS total_qty",
+            "  FROM dbo.work_orders w",
+            "  WHERE w.product_id = p.id",
+            ") AS wo_planned",
             "LEFT JOIN dbo.collections c ON c.id = p.collection_id",
             "LEFT JOIN dbo.sprints sp ON sp.id = p.sprint_id",
         ]
@@ -1565,16 +1572,6 @@ END
             sql.append("LEFT JOIN dbo.v_products_with_progress v ON v.id = p.id")
         if has_mf:
             sql.append("LEFT JOIN dbo.v_product_main_fabric mf ON mf.product_id = p.id")
-        if has_wo:
-            # v_work_orders KHÔNG có product_id; lấy TOP 1 WO theo product_code
-            sql.append(
-                "OUTER APPLY ("
-                "  SELECT TOP (1) planned_qty, factory_name, planned_start "
-                "  FROM dbo.v_work_orders w "
-                "  WHERE w.product_code = p.product_code "
-                "  ORDER BY w.planned_start DESC"
-                ") wo"
-            )
 
         where, args = ["1=1"], []
         if kw and kw.strip():

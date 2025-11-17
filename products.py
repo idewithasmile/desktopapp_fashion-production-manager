@@ -894,19 +894,6 @@ class ProductListWidget(QWidget):
     def _load(self):
         self._reentrant = True
         rows = self._rows(); self.tbl.setRowCount(len(rows))
-
-        # TÍNH TỔNG KẾ HOẠCH SX CHO TỪNG SẢN PHẨM
-        for r in rows:
-            pid = r.get('id')
-            if pid is None:
-                r['planned_qty'] = r.get('planned_qty') or 0
-                continue
-            q = self.db.query(
-                "SELECT SUM(qty) AS q FROM dbo.work_orders WHERE product_id=?",
-                [pid],
-            )
-            s = q[0] if q else {}
-            r['planned_qty'] = s.get('q') or 0
         for i, r in enumerate(rows):
             # image
             img = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=(SELECT id FROM dbo.products WHERE product_code=?)", [r['product_code']])
@@ -926,7 +913,7 @@ class ProductListWidget(QWidget):
             self.tbl.setItem(i,4,QTableWidgetItem(r.get('collection_code') or ''))
             self.tbl.setItem(i,5,QTableWidgetItem(r.get('main_fabric') or ''))
             self.tbl.setItem(i,6,QTableWidgetItem(r.get('fabric_supplier_name') or ''))
-            self.tbl.setItem(i,7,QTableWidgetItem(str(r.get('planned_qty') or '')))
+            self.tbl.setItem(i,7,QTableWidgetItem(str(r.get('planned_qty') or 0)))
             self.tbl.setItem(i,8,QTableWidgetItem(r.get('factory_name') or ''))
             self.tbl.setItem(i,9,QTableWidgetItem(r.get('factory_phone') or ''))
             self.tbl.setItem(i,10,QTableWidgetItem(r.get('factory_email') or ''))
@@ -1793,6 +1780,15 @@ class ProductsManagementWidget(QWidget):
                 val = r.get(key) if key else ""
                 if key in ("created_at","updated_at") and val:
                     val = str(val)[:19]
+
+                if key == "planned_qty" and val not in (None, ""):
+                    try:
+                        val = int(val)
+                    except Exception:
+                        try:
+                            val = int(float(val))
+                        except Exception:
+                            pass
 
                 # Ô trạng thái: hiển thị tiếng Việt, màu theo mã gốc
                 if key == "status":
