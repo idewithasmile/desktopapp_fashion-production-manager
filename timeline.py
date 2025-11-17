@@ -293,6 +293,19 @@ class BarItem(QObject, QGraphicsRectItem):
             if it:
                 it.setVisible(False)
 
+    def _timeline_widget(self):
+        scene = self.scene()
+        if not scene:
+            return None
+        views = scene.views()
+        if not views:
+            return None
+        view = views[0]
+        w = view.parent()
+        while w is not None and not hasattr(w, "request_drag_scroll"):
+            w = w.parent()
+        return w
+
     def _update_drag_hints(self):
         self._ensure_hints()
         r = self.rect()
@@ -369,6 +382,25 @@ class BarItem(QObject, QGraphicsRectItem):
         self.setRect(r)
         self._update_drag_hints()
 
+        tw = self._timeline_widget()
+        if tw:
+            direction = 0
+            scene = self.scene()
+            if scene:
+                views = scene.views()
+                if views:
+                    view = views[0]
+                    scene_pos = self.mapToScene(e.pos())
+                    view_pos = view.mapFromScene(scene_pos)
+                    margin = 40
+                    if view_pos.x() < margin:
+                        direction = -1
+                    elif view_pos.x() > view.viewport().width() - margin:
+                        direction = 1
+            tw.request_drag_scroll(direction)
+
+        super().mouseMoveEvent(e)
+
     def mouseReleaseEvent(self, e):
         if not self._edit_enabled() or not self._drag_mode:
             return
@@ -381,6 +413,16 @@ class BarItem(QObject, QGraphicsRectItem):
         self.changed.emit(self.wo_id, s.strftime("%Y-%m-%d"), e_.strftime("%Y-%m-%d"))
         self._drag_mode = None
         self._hide_hints()
+
+        tw = self._timeline_widget()
+        if tw:
+            tw.request_drag_scroll(0)
+
+        super().mouseReleaseEvent(e)
+
+    def _auto_scroll_on_drag(self, ev):
+        # tắt auto-scroll để tránh treo / crash
+        return
 
 class TimelineView(QGraphicsView):
     def __init__(self, parent=None):
@@ -437,6 +479,13 @@ class TimelineWidget(QWidget):
         self._min_day_w = 12.0
         self._max_day_w = 40.0
         self._build_ui()
+        self._is_timeline_page = True
+        self._drag_scroll_dir = 0
+        self._drag_scroll_timer = QTimer(self)
+        self._drag_scroll_timer.setInterval(25)
+        self._drag_scroll_timer.timeout.connect(self._on_drag_scroll_tick)
+        self._initial_today_done = False
+        self._last_scroll_value = 0
         self.reload()
 
     # UI
@@ -448,6 +497,7 @@ class TimelineWidget(QWidget):
 
         filters = QHBoxLayout(); filters.setSpacing(8)
         self.cb_factory = QComboBox(self); self.cb_factory.addItem("Tất cả nhà SX", None)
+        self.cmb_factory = self.cb_factory
         self._load_factories()
         self.de_from = QDateEdit(self); self.de_from.setCalendarPopup(True)
         self.de_to   = QDateEdit(self); self.de_to.setCalendarPopup(True)
@@ -455,10 +505,10 @@ class TimelineWidget(QWidget):
         self.de_to.setDate(QDate.currentDate().addDays(56))
         for w in (QLabel("Nhà SX:"), self.cb_factory, QLabel("Từ:"), self.de_from, QLabel("Đến:"), self.de_to):
             filters.addWidget(w)
-        self.btn_clear = QPushButton("Xóa lọc")
-        self.btn_clear.setVisible(False)
-        self.btn_clear.clicked.connect(self._clear_filters)
-        filters.addWidget(self.btn_clear)
+        self.btn_clear_filter = QPushButton("Xóa lọc")
+        self.btn_clear_filter.setCursor(Qt.PointingHandCursor)
+        self.btn_clear_filter.clicked.connect(self._clear_filters)
+        filters.addWidget(self.btn_clear_filter)
 
         buttons = QHBoxLayout(); buttons.setSpacing(8)
         self.btn_toggle = QPushButton("Xem Timeline"); self.btn_toggle.clicked.connect(self._toggle_mode)
@@ -537,6 +587,7 @@ class TimelineWidget(QWidget):
         row.addWidget(self.view_right, 1)
         lay_g.addLayout(row, 1)
         self.stack.addWidget(page_tl)
+        self.page_timeline = page_tl
 
         # nút "⟲ Hôm nay" nổi trên header timeline (cùng hàng với tháng/ngày)
         self.btn_today = QPushButton("⟲ Hôm nay", self)
@@ -550,6 +601,15 @@ class TimelineWidget(QWidget):
         # trong viewport timeline, lệch nhẹ sang phải – nằm dưới hàng tháng/ngày
         self.btn_today.clicked.connect(self._scroll_to_today)
 
+        # lưu trạng thái filter mặc định
+        self._filter_default_state = {}
+        if hasattr(self, "ed_filter"):
+            self._filter_default_state["ed_filter"] = self.ed_filter.text()
+        if hasattr(self, "cmb_status"):
+            self._filter_default_state["cmb_status"] = self.cmb_status.currentIndex()
+        if hasattr(self, "cmb_factory"):
+            self._filter_default_state["cmb_factory"] = self.cmb_factory.currentIndex()
+
         self._update_clear_filter_button()
 
         try: BUS.data_changed.connect(self._on_bus)
@@ -558,6 +618,8 @@ class TimelineWidget(QWidget):
     def _toggle_mode(self):
         new_idx = 1 - self.stack.currentIndex()
         self.stack.setCurrentIndex(new_idx)
+        self._is_timeline_page = new_idx == 1
+        self._update_today_button()
         self.btn_toggle.setText("Xem Bảng" if new_idx==1 else "Xem Timeline")
         self.btn_edit.setVisible(new_idx==1)
         # rời timeline -> tắt edit
@@ -722,24 +784,37 @@ class TimelineWidget(QWidget):
         self._update_clear_filter_button()
 
     def _update_clear_filter_button(self):
-        if not hasattr(self, "btn_clear"):  # pragma: no cover
+        """Xám khi = mặc định, đỏ khi khác mặc định."""
+        if not hasattr(self, "btn_clear_filter"):
             return
 
-        has_filter = (
-            self.cb_factory.currentIndex() != 0 or
-            self.de_from.date() != self._def_from or
-            self.de_to.date() != self._def_to
-        )
+        d = getattr(self, "_filter_default_state", {})
 
-        self.btn_clear.setVisible(has_filter)
+        has_filter = False
+
+        if hasattr(self, "ed_filter") and "ed_filter" in d:
+            if self.ed_filter.text() != d["ed_filter"]:
+                has_filter = True
+
+        if hasattr(self, "cmb_status") and "cmb_status" in d:
+            if self.cmb_status.currentIndex() != d["cmb_status"]:
+                has_filter = True
+
+        if hasattr(self, "cmb_factory") and "cmb_factory" in d:
+            if self.cmb_factory.currentIndex() != d["cmb_factory"]:
+                has_filter = True
+
         if has_filter:
-            self.btn_clear.setStyleSheet(
-                "QPushButton{background:#fee2e2;color:#b91c1c;border:1px solid #b91c1c;"
-                "padding:2px 8px;border-radius:4px;font-weight:600;}"
+            self.btn_clear_filter.setStyleSheet(
+                "QPushButton{background:#fee2e2;color:#b91c1c;"
+                "border:1px solid #b91c1c;padding:2px 8px;"
+                "border-radius:4px;font-weight:600;}"
             )
         else:
-            self.btn_clear.setStyleSheet(
-                "QPushButton{padding:2px 8px;border-radius:4px;}"
+            self.btn_clear_filter.setStyleSheet(
+                "QPushButton{background:#e5e7eb;color:#6b7280;"
+                "border:1px solid #d1d5db;padding:2px 8px;"
+                "border-radius:4px;}"
             )
 
     # Data
@@ -770,6 +845,12 @@ class TimelineWidget(QWidget):
         return not (ed < f or sd > t)
 
     def reload(self):
+        if not self.db:
+            return
+
+        if hasattr(self, "view_right") and self.view_right.horizontalScrollBar():
+            self._last_scroll_value = self.view_right.horizontalScrollBar().value()
+
         fid = self.cb_factory.currentData()
         f = self.de_from.date().toString("yyyy-MM-dd")
         t = self.de_to.date().toString("yyyy-MM-dd")
@@ -806,6 +887,7 @@ class TimelineWidget(QWidget):
         self._fill_table()
         if getattr(self, "stack", None) and self.stack.currentIndex() == 1:
             self._draw_timeline()
+        self._update_clear_filter_button()
 
     def _fill_table(self):
         self.tbl.setRowCount(len(self._rows))
@@ -1101,16 +1183,14 @@ class TimelineWidget(QWidget):
         self.view_left.setSceneRect(0, 0, LEFT_W, height)
         self.view_right.setSceneRect(0, 0, widthR, height)
 
-        self.view_left.ensureVisible(
-            QRectF(0, 0, LEFT_W, HEAD_H1 + HEAD_H2 + ROW_H),
-            5,
-            5,
-        )
-        self.view_right.ensureVisible(
-            QRectF(0, 0, min(widthR, 28 * self._day_w), HEAD_H1 + HEAD_H2 + ROW_H),
-            20,
-            20,
-        )
+        sb = self.view_right.horizontalScrollBar()
+        if not self._initial_today_done:
+            self._scroll_to_today_left_third()
+            self._initial_today_done = True
+        else:
+            target = max(0, min(self._last_scroll_value, sb.maximum()))
+            sb.setValue(target)
+            self._update_today_button()
 
         # luôn để drag mode off để BarItem có thể xử lý sự kiện kéo
         self.view_right.setDragMode(QGraphicsView.NoDrag)
@@ -1134,8 +1214,26 @@ class TimelineWidget(QWidget):
         self.btn_today.move(int(x), int(y))
         self.btn_today.raise_()
 
+    def _is_timeline_visible(self) -> bool:
+        if hasattr(self, "stack") and hasattr(self, "page_timeline"):
+            return self.stack.currentWidget() is self.page_timeline
+        if hasattr(self, "page_timeline"):
+            return self.page_timeline.isVisible()
+        return True
+
     def _update_today_button(self, _=None):
-        if not hasattr(self, "btn_today") or not hasattr(self, "_origin"):
+        if not hasattr(self, "btn_today"):
+            return
+
+        if not self._is_timeline_visible():
+            self.btn_today.setVisible(False)
+            return
+
+        if not hasattr(self, "view_right"):
+            self.btn_today.setVisible(False)
+            return
+
+        if not hasattr(self, "_origin"):
             return
 
         today = date.today()
@@ -1143,6 +1241,7 @@ class TimelineWidget(QWidget):
 
         sb = self.view_right.horizontalScrollBar()
         v = sb.value()
+        self._last_scroll_value = v
         w = self.view_right.viewport().width()
 
         self._reposition_today_button()
@@ -1159,6 +1258,55 @@ class TimelineWidget(QWidget):
         sb = self.view_right.horizontalScrollBar()
         w = self.view_right.viewport().width()
         target = int(max(0, min(x - w / 2, sb.maximum())))
+        sb.setValue(target)
+        self._update_today_button()
+
+    def request_drag_scroll(self, direction: int):
+        direction = -1 if direction < 0 else (1 if direction > 0 else 0)
+        if direction == self._drag_scroll_dir:
+            return
+        self._drag_scroll_dir = direction
+
+        if self._drag_scroll_dir == 0:
+            self._drag_scroll_timer.stop()
+        else:
+            if not self._drag_scroll_timer.isActive():
+                self._drag_scroll_timer.start()
+
+    def _on_drag_scroll_tick(self):
+        if self._drag_scroll_dir == 0:
+            self._drag_scroll_timer.stop()
+            return
+        if not hasattr(self, "view_right"):
+            self._drag_scroll_timer.stop()
+            return
+
+        view = self.view_right
+        sb = view.horizontalScrollBar()
+        if sb is None:
+            self._drag_scroll_timer.stop()
+            return
+
+        step = 4
+        new_val = sb.value() + step * self._drag_scroll_dir
+        new_val = max(sb.minimum(), min(sb.maximum(), new_val))
+        if new_val == sb.value():
+            self._drag_scroll_dir = 0
+            self._drag_scroll_timer.stop()
+            return
+
+        sb.setValue(new_val)
+        self._update_today_button()
+
+    def _scroll_to_today_left_third(self):
+        if not hasattr(self, "_origin"):
+            return
+        today = date.today()
+        x = (today - self._origin).days * self._day_w
+        sb = self.view_right.horizontalScrollBar()
+        w = self.view_right.viewport().width()
+
+        target = int(max(0, min(x - w / 3, sb.maximum())))
         sb.setValue(target)
         self._update_today_button()
 

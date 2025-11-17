@@ -894,6 +894,19 @@ class ProductListWidget(QWidget):
     def _load(self):
         self._reentrant = True
         rows = self._rows(); self.tbl.setRowCount(len(rows))
+
+        # TÍNH TỔNG KẾ HOẠCH SX CHO TỪNG SẢN PHẨM
+        for r in rows:
+            pid = r.get('id')
+            if pid is None:
+                r['planned_qty'] = r.get('planned_qty') or 0
+                continue
+            q = self.db.query(
+                "SELECT SUM(qty) AS q FROM dbo.work_orders WHERE product_id=?",
+                [pid],
+            )
+            s = q[0] if q else {}
+            r['planned_qty'] = s.get('q') or 0
         for i, r in enumerate(rows):
             # image
             img = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=(SELECT id FROM dbo.products WHERE product_code=?)", [r['product_code']])
