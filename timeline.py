@@ -8,7 +8,8 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QDateEdit,
     QStackedWidget, QTableWidget, QTableWidgetItem, QAbstractItemView, QMessageBox,
     QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsItem, QDialog, QFormLayout, QDialogButtonBox, QLabel,
-    QMenu, QLineEdit, QListWidget, QListWidgetItem, QDoubleSpinBox, QSizePolicy, QGraphicsTextItem
+    QMenu, QLineEdit, QListWidget, QListWidgetItem, QDoubleSpinBox, QSizePolicy, QGraphicsTextItem, QToolButton,
+    QCheckBox, QWidgetAction
 )
 
 from db import DatabaseManager
@@ -472,6 +473,12 @@ class TimelineWidget(QWidget):
         self.db = db
         self._rows: List[Dict] = []
         self._factory_map: Dict[int,str] = {}
+        self._status_selected = set()
+        self._known_statuses: List[str] = []
+        self._rebuilding_status_menu = False
+        self._year_selected = set()
+        self._known_years: List[int] = []
+        self._rebuilding_year_menu = False
         self._origin = date.today() - timedelta(days=7)
         self._edit_mode = False
         self._bar_items = []
@@ -488,6 +495,7 @@ class TimelineWidget(QWidget):
         self._drag_scroll_timer.timeout.connect(self._on_drag_scroll_tick)
         self._initial_today_done = False
         self._last_scroll_value = 0
+        self._reloading = False
         self.reload()
 
     # UI
@@ -498,15 +506,34 @@ class TimelineWidget(QWidget):
         bar = QHBoxLayout(); bar.setSpacing(8); root.addLayout(bar)
 
         filters = QHBoxLayout(); filters.setSpacing(8)
-        self.cb_factory = QComboBox(self); self.cb_factory.addItem("Tất cả nhà SX", None)
-        self.cmb_factory = self.cb_factory
+        filters.addWidget(QLabel("Tìm kiếm:"))
+        self.ed_filter = QLineEdit(self)
+        self.ed_filter.setPlaceholderText("Tìm kiếm WO / sản phẩm / xưởng...")
+        self.ed_filter.setMinimumWidth(320)
+        filters.addWidget(self.ed_filter, 3)
+
+        filters.addWidget(QLabel("Xưởng sản xuất:"))
+        self.cb_factory = QComboBox(self)
+        self.cb_factory.addItem("Tất cả nhà SX", None)
         self._load_factories()
-        self.de_from = QDateEdit(self); self.de_from.setCalendarPopup(True)
-        self.de_to   = QDateEdit(self); self.de_to.setCalendarPopup(True)
-        self.de_from.setDate(QDate.currentDate().addDays(-14))
-        self.de_to.setDate(QDate.currentDate().addDays(56))
-        for w in (QLabel("Nhà SX:"), self.cb_factory, QLabel("Từ:"), self.de_from, QLabel("Đến:"), self.de_to):
-            filters.addWidget(w)
+        filters.addWidget(self.cb_factory)
+
+        self.btn_years = QToolButton(self)
+        self.btn_years.setPopupMode(QToolButton.InstantPopup)
+        self.btn_years.setAutoRaise(False)
+        self.btn_years.setText("Năm: Tất cả")
+        self._year_menu = QMenu(self.btn_years)
+        self.btn_years.setMenu(self._year_menu)
+        filters.addWidget(self.btn_years)
+
+        self.btn_status = QToolButton(self)
+        self.btn_status.setPopupMode(QToolButton.InstantPopup)
+        self.btn_status.setAutoRaise(False)
+        self.btn_status.setText("Trạng thái: Tất cả")
+        self._status_menu = QMenu(self.btn_status)
+        self.btn_status.setMenu(self._status_menu)
+        filters.addWidget(self.btn_status)
+
         self.btn_clear_filter = QPushButton("Xóa lọc")
         self.btn_clear_filter.setCursor(Qt.PointingHandCursor)
         self.btn_clear_filter.clicked.connect(self._clear_filters)
@@ -523,13 +550,10 @@ class TimelineWidget(QWidget):
 
         # lưu trạng thái mặc định để hiển thị nút Xóa lọc
         self._def_factory = self.cb_factory.currentData()
-        self._def_from = self.de_from.date()
-        self._def_to = self.de_to.date()
 
         # tự lọc khi thay đổi điều kiện
+        self.ed_filter.textChanged.connect(self._on_filter_changed)
         self.cb_factory.currentIndexChanged.connect(self._on_filter_changed)
-        self.de_from.dateChanged.connect(self._on_filter_changed)
-        self.de_to.dateChanged.connect(self._on_filter_changed)
 
         self.stack = QStackedWidget(self); root.addWidget(self.stack, 1)
 
@@ -540,6 +564,10 @@ class TimelineWidget(QWidget):
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl.hideColumn(8)
+        self.tbl.setSortingEnabled(True)
+        hdr = self.tbl.horizontalHeader()
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(True)
         self.tbl.doubleClicked.connect(self._table_double_clicked)
         self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tbl.customContextMenuRequested.connect(self._on_tbl_menu)
@@ -602,15 +630,6 @@ class TimelineWidget(QWidget):
         )
         # trong viewport timeline, lệch nhẹ sang phải – nằm dưới hàng tháng/ngày
         self.btn_today.clicked.connect(self._scroll_to_today)
-
-        # lưu trạng thái filter mặc định
-        self._filter_default_state = {}
-        if hasattr(self, "ed_filter"):
-            self._filter_default_state["ed_filter"] = self.ed_filter.text()
-        if hasattr(self, "cmb_status"):
-            self._filter_default_state["cmb_status"] = self.cmb_status.currentIndex()
-        if hasattr(self, "cmb_factory"):
-            self._filter_default_state["cmb_factory"] = self.cmb_factory.currentIndex()
 
         self._update_clear_filter_button()
 
@@ -772,6 +791,8 @@ class TimelineWidget(QWidget):
             self._draw_timeline()
 
     def _on_filter_changed(self, *args):
+        if getattr(self, "_reloading", False):
+            return
         self.reload()
         self._update_clear_filter_button()
         if self.stack.currentIndex()==1:
@@ -779,9 +800,17 @@ class TimelineWidget(QWidget):
 
     def _clear_filters(self):
         # về trạng thái mặc định
+        if hasattr(self, "ed_filter"):
+            self.ed_filter.blockSignals(True)
+            self.ed_filter.clear()
+            self.ed_filter.blockSignals(False)
+        self.cb_factory.blockSignals(True)
         self.cb_factory.setCurrentIndex(0)
-        self.de_from.setDate(self._def_from)
-        self.de_to.setDate(self._def_to)
+        self.cb_factory.blockSignals(False)
+        self._status_selected.clear()
+        self._year_selected.clear()
+        self._update_status_button_label()
+        self._update_year_button_label()
         self.reload()
         self._update_clear_filter_button()
 
@@ -790,20 +819,22 @@ class TimelineWidget(QWidget):
         if not hasattr(self, "btn_clear_filter"):
             return
 
-        d = getattr(self, "_filter_default_state", {})
-
         has_filter = False
 
-        if hasattr(self, "ed_filter") and "ed_filter" in d:
-            if self.ed_filter.text() != d["ed_filter"]:
+        if hasattr(self, "ed_filter") and self.ed_filter.text().strip():
+            has_filter = True
+
+        if getattr(self, "cb_factory", None) is not None:
+            current_factory = self.cb_factory.currentData()
+            if current_factory != getattr(self, "_def_factory", None):
                 has_filter = True
 
-        if hasattr(self, "cmb_status") and "cmb_status" in d:
-            if self.cmb_status.currentIndex() != d["cmb_status"]:
+        if getattr(self, "_status_selected", None):
+            if len(self._status_selected) > 0:
                 has_filter = True
 
-        if hasattr(self, "cmb_factory") and "cmb_factory" in d:
-            if self.cmb_factory.currentIndex() != d["cmb_factory"]:
+        if getattr(self, "_year_selected", None):
+            if len(self._year_selected) > 0:
                 has_filter = True
 
         if has_filter:
@@ -818,6 +849,206 @@ class TimelineWidget(QWidget):
                 "border:1px solid #d1d5db;padding:2px 8px;"
                 "border-radius:4px;}"
             )
+
+    @staticmethod
+    def _vn_normalize(text: str) -> str:
+        import unicodedata
+        if not text:
+            return ""
+        text = unicodedata.normalize("NFD", text)
+        return "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+
+    @staticmethod
+    def _vn_has_accent(text: str) -> bool:
+        import unicodedata
+        if not text:
+            return False
+        norm = unicodedata.normalize("NFD", text)
+        return any(unicodedata.category(ch) == "Mn" for ch in norm)
+
+    def _row_search_text(self, r) -> str:
+        """Chuỗi dùng để search (WO, mã SP, tên SP, xưởng)."""
+        vals = []
+        for key in ("wo_no", "product_code", "product_name", "factory_name"):
+            try:
+                # dict
+                vals.append(str(r.get(key) or ""))
+            except Exception:
+                # pyodbc.Row
+                try:
+                    vals.append(str(r[key] or ""))
+                except Exception:
+                    vals.append("")
+        return " ".join(vals)
+
+    def _apply_text_and_status_filters(self, rows):
+        kw = self.ed_filter.text().strip() if hasattr(self, "ed_filter") else ""
+        selected = {str(s).upper() for s in getattr(self, "_status_selected", set())}
+
+        out = list(rows)
+
+        # lưu lại để fallback nếu tìm có dấu ra 0 kết quả
+        base_for_text = list(out)
+
+        if kw:
+            if self._vn_has_accent(kw):
+                key = kw.lower()
+                tmp = [
+                    r for r in base_for_text
+                    if key in self._row_search_text(r).lower()
+                ]
+                if not tmp:
+                    key2 = self._vn_normalize(kw).lower()
+                    tmp = [
+                        r for r in base_for_text
+                        if key2 in self._vn_normalize(self._row_search_text(r)).lower()
+                    ]
+                out = tmp
+            else:
+                key = self._vn_normalize(kw).lower()
+                out = [
+                    r for r in base_for_text
+                    if key in self._vn_normalize(self._row_search_text(r)).lower()
+                ]
+
+        if selected:
+            out = [
+                r for r in out
+                if str(r.get("status") or "").upper() in selected
+            ]
+
+        return out
+
+    def _rebuild_status_menu(self):
+        if not hasattr(self, "_status_menu"):
+            return
+
+        self._rebuilding_status_menu = True
+        self._status_menu.clear()
+        self._status_checkboxes = []
+
+        statuses = self._known_statuses or ["PLANNED", "IN_PROGRESS", "LATE", "DONE"]
+
+        container = QWidget(self._status_menu)
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(6, 4, 6, 4)
+
+        for st in statuses:
+            code = st.upper()
+            cb = QCheckBox(st, container)
+            cb.setChecked(code in self._status_selected)
+            cb.toggled.connect(lambda checked, s=code: self._on_status_toggled(s, checked))
+            lay.addWidget(cb)
+            self._status_checkboxes.append(cb)
+
+        container.setLayout(lay)
+        act = QWidgetAction(self._status_menu)
+        act.setDefaultWidget(container)
+        self._status_menu.addAction(act)
+
+        self._rebuilding_status_menu = False
+        self._update_status_button_label()
+
+    def _on_status_toggled(self, status_code: str, checked: bool):
+        if getattr(self, "_rebuilding_status_menu", False):
+            return
+        if checked:
+            self._status_selected.add(status_code)
+        else:
+            self._status_selected.discard(status_code)
+        self._update_status_button_label()
+        self._on_filter_changed()
+
+    def _update_status_button_label(self):
+        if not hasattr(self, "btn_status"):
+            return
+        if not self._status_selected:
+            self.btn_status.setText("Trạng thái: Tất cả")
+        else:
+            short = ", ".join(sorted(self._status_selected))
+            self.btn_status.setText(f"Trạng thái: {short}")
+
+    def _rebuild_year_menu(self):
+        if not hasattr(self, "_year_menu"):
+            return
+
+        self._rebuilding_year_menu = True
+        self._year_menu.clear()
+        self._year_checkboxes = []
+
+        years = self._known_years or []
+
+        container = QWidget(self._year_menu)
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(6, 4, 6, 4)
+
+        for y in years:
+            cb = QCheckBox(str(y), container)
+            cb.setChecked(y in self._year_selected)
+            cb.toggled.connect(lambda checked, year=y: self._on_year_toggled(year, checked))
+            lay.addWidget(cb)
+            self._year_checkboxes.append(cb)
+
+        container.setLayout(lay)
+        act = QWidgetAction(self._year_menu)
+        act.setDefaultWidget(container)
+        self._year_menu.addAction(act)
+
+        self._rebuilding_year_menu = False
+        self._update_year_button_label()
+
+    def _on_year_toggled(self, year: int, checked: bool):
+        if getattr(self, "_rebuilding_year_menu", False):
+            return
+        if checked:
+            self._year_selected.add(year)
+        else:
+            self._year_selected.discard(year)
+        self._update_year_button_label()
+        self._on_filter_changed()
+
+    def _update_year_button_label(self):
+        if not hasattr(self, "btn_years"):
+            return
+        if not self._year_selected:
+            self.btn_years.setText("Năm: Tất cả")
+        else:
+            short = ", ".join(str(y) for y in sorted(self._year_selected))
+            self.btn_years.setText(f"Năm: {short}")
+
+    def _extract_years_from_row(self, r: Dict) -> set[int]:
+        years = set()
+        for key in ("planned_start", "planned_end", "start", "end"):
+            val = r.get(key)
+            if not val:
+                continue
+            if isinstance(val, date):
+                years.add(val.year)
+                continue
+            if isinstance(val, str):
+                try:
+                    years.add(datetime.fromisoformat(val[:10]).year)
+                except Exception:
+                    try:
+                        d = QDate.fromString(val, "yyyy-MM-dd")
+                        if d.isValid():
+                            years.add(d.year())
+                    except Exception:
+                        pass
+        return years
+
+    def _apply_year_filter(self, rows: List[Dict]) -> List[Dict]:
+        if not self._year_selected:
+            return rows
+
+        years = set(self._year_selected)
+        def row_matches(r: Dict) -> bool:
+            for y in self._extract_years_from_row(r):
+                if y in years:
+                    return True
+            return False
+
+        return [r for r in rows if row_matches(r)]
 
     # Data
     def _load_factories(self):
@@ -839,71 +1070,109 @@ class TimelineWidget(QWidget):
             except Exception: return None
         return None
 
-    def _overlap(self, s, e, f: date, t: date) -> bool:
-        sd = self._as_date(s); ed = self._as_date(e)
-        if not sd and not ed: return True
-        if sd and not ed: ed = sd
-        if ed and not sd: sd = ed
-        return not (ed < f or sd > t)
-
     def reload(self):
+        if getattr(self, "_reloading", False):
+            return
         if not self.db:
             return
 
-        if hasattr(self, "view_right") and self.view_right.horizontalScrollBar():
-            self._last_scroll_value = self.view_right.horizontalScrollBar().value()
-
-        fid = self.cb_factory.currentData()
-        f = self.de_from.date().toString("yyyy-MM-dd")
-        t = self.de_to.date().toString("yyyy-MM-dd")
-
+        self._reloading = True
         try:
-            self._rows = self.db.work_orders_for_timeline(factory_id=fid, date_from=f, date_to=t)
-        except Exception:
-            sql = """
-                SELECT
-                  w.id AS wo_id, w.wo_no, p.product_code, p.product_name,
-                  w.factory_id, f.factory_name, w.planned_qty,
-                  CONVERT(varchar(10), w.planned_start, 23) AS planned_start,
-                  CONVERT(varchar(10), w.planned_end,   23) AS planned_end,
-                  w.status
-                FROM dbo.work_orders w
-                JOIN dbo.products  p ON p.id = w.product_id
-                LEFT JOIN dbo.factories f ON f.id = w.factory_id
-                WHERE (? IS NULL OR w.factory_id = ?)
-                  AND ISNULL(w.planned_end,   w.planned_start) >= ?
-                  AND ISNULL(w.planned_start, w.planned_end)   <= ?
-                ORDER BY f.factory_name, ISNULL(w.planned_start, w.planned_end), p.product_code;
-            """
-            self._rows = self.db.query(sql, [fid, fid, f, t])
+            if hasattr(self, "view_right") and self.view_right.horizontalScrollBar():
+                self._last_scroll_value = self.view_right.horizontalScrollBar().value()
 
-        # Lọc lần nữa phía client để chắc
-        ff = self.de_from.date().toPython()
-        tt = self.de_to.date().toPython()
-        self._rows = [
-            r for r in self._rows
-            if (fid is None or int(r.get("factory_id") or 0) == int(fid))
-            and self._overlap(r.get("planned_start"), r.get("planned_end"), ff, tt)
-        ]
+            fid = self.cb_factory.currentData()
 
-        self._fill_table()
-        if getattr(self, "stack", None) and self.stack.currentIndex() == 1:
-            self._draw_timeline()
-        self._update_clear_filter_button()
+            try:
+                rows = self.db.work_orders_for_timeline(factory_id=fid)
+            except Exception:
+                sql = """
+                    SELECT
+                      w.id AS wo_id, w.wo_no, p.product_code, p.product_name,
+                      w.factory_id, f.factory_name, w.planned_qty,
+                      CONVERT(varchar(10), w.planned_start, 23) AS planned_start,
+                      CONVERT(varchar(10), w.planned_end,   23) AS planned_end,
+                      w.status
+                    FROM dbo.work_orders w
+                    JOIN dbo.products  p ON p.id = w.product_id
+                    LEFT JOIN dbo.factories f ON f.id = w.factory_id
+                    WHERE (? IS NULL OR w.factory_id = ?)
+                    ORDER BY f.factory_name, ISNULL(w.planned_start, w.planned_end), p.product_code;
+                """
+                rows = self.db.query(sql, [fid, fid])
+
+            self._known_statuses = sorted(
+                {str(r.get("status") or "").upper() for r in rows if r.get("status")}
+            )
+            years = set()
+            for r in rows:
+                years.update(self._extract_years_from_row(r))
+            self._known_years = sorted(years)
+
+            self._rebuild_status_menu()
+            self._rebuild_year_menu()
+
+            rows = self._apply_year_filter(rows)
+            rows = self._apply_text_and_status_filters(rows)
+            self._rows = rows
+
+            self._fill_table()
+            if getattr(self, "stack", None) and self.stack.currentIndex() == 1:
+                self._draw_timeline()
+            self._update_clear_filter_button()
+        finally:
+            self._reloading = False
 
     def _fill_table(self):
         self.tbl.setRowCount(len(self._rows))
-        for i, r in enumerate(self._rows):
+        for row_idx, r in enumerate(self._rows):
             def setc(j, val):
                 it = QTableWidgetItem("" if val is None else str(val))
-                if j in (5,6): it.setTextAlignment(Qt.AlignCenter)
-                self.tbl.setItem(i, j, it)
+                if j in (5, 6):
+                    it.setTextAlignment(Qt.AlignCenter)
+                self.tbl.setItem(row_idx, j, it)
+
             setc(0, r.get("wo_no") or r.get("wo_id"))
-            setc(1, r.get("product_code")); setc(2, r.get("product_name"))
+            setc(1, r.get("product_code"))
+            setc(2, r.get("product_name"))
             fname = self._factory_map.get(int(r.get("factory_id") or 0)) or r.get("factory_name") or ""
-            setc(3, fname); setc(4, r.get("planned_qty"))
-            setc(5, r.get("planned_start")); setc(6, r.get("planned_end"))
-            setc(7, r.get("status")); self.tbl.setItem(i, 8, QTableWidgetItem(str(int(r["wo_id"]))))
+            setc(3, fname)
+
+            qty_raw = r.get("qty") or r.get("planned_qty") or 0
+            try:
+                qty_val = int(qty_raw)
+            except (TypeError, ValueError):
+                qty_val = 0
+            item_qty = QTableWidgetItem(str(qty_val))
+            item_qty.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(row_idx, 4, item_qty)
+
+            setc(5, r.get("planned_start"))
+            setc(6, r.get("planned_end"))
+
+            status_text = str(r.get("status") or "")
+            item_status = QTableWidgetItem(status_text)
+            self.tbl.setItem(row_idx, 7, item_status)
+
+            cell_widget = QWidget(self.tbl)
+            lay = QHBoxLayout(cell_widget)
+            lay.setContentsMargins(2, 0, 2, 0)
+            lbl = QLabel(status_text, cell_widget)
+            lay.addWidget(lbl)
+            lay.addStretch()
+            if status_text.upper() == "LATE":
+                btn = QPushButton("Đã xong", cell_widget)
+                wo_id = r.get("id") or r.get("wo_id")
+                btn.setProperty("wo_id", wo_id)
+                btn.clicked.connect(self._on_mark_done_clicked)
+                lay.addWidget(btn)
+            cell_widget.setLayout(lay)
+            self.tbl.setCellWidget(row_idx, 7, cell_widget)
+
+            wo_id = r.get("id") or r.get("wo_id")
+            item_id = QTableWidgetItem(str(wo_id if wo_id is not None else ""))
+            self.tbl.setItem(row_idx, 8, item_id)
+
         self.tbl.resizeColumnsToContents()
 
     def _selected_wo_id(self) -> Optional[int]:
@@ -918,6 +1187,25 @@ class TimelineWidget(QWidget):
         s = self.tbl.item(i,5).text() if self.tbl.item(i,5) else None
         e = self.tbl.item(i,6).text() if self.tbl.item(i,6) else None
         self._edit_deadline(wo_id, s, e)
+
+    def _on_mark_done_clicked(self):
+        btn = self.sender()
+        if not isinstance(btn, QPushButton):
+            return
+        wo_id = btn.property("wo_id")
+        if not wo_id:
+            return
+        try:
+            wo_id_int = int(wo_id)
+        except (TypeError, ValueError):
+            return
+
+        self.db.execute(
+            "UPDATE dbo.work_orders SET status = ? WHERE id = ?",
+            ["DONE", wo_id_int],
+        )
+
+        self.reload()
 
     def _edit_deadline(self, wo_id: Optional[int]=None, start: Optional[str]=None, end: Optional[str]=None):
         if wo_id is None:
@@ -1079,10 +1367,6 @@ class TimelineWidget(QWidget):
         tdate = right_limit_date
         if fdate > tdate:
             fdate, tdate = tdate, fdate
-
-        # cập nhật 2 ô date edit cho đúng range thực tế
-        self.de_from.setDate(QDate(fdate.year, fdate.month, fdate.day))
-        self.de_to.setDate(QDate(tdate.year, tdate.month, tdate.day))
 
         total = max(1, (tdate - fdate).days + 1)
         self._origin = fdate
@@ -1350,10 +1634,6 @@ class TimelineWidget(QWidget):
             except Exception as e:
                 print("BUS work_orders update error:", e)
 
-            try:
-                self.reload()
-            except Exception as e:
-                print("Timeline reload error:", e)
         except Exception as err:
             QMessageBox.critical(self, "Lỗi", str(err))
 
