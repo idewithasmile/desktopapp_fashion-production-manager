@@ -1,11 +1,11 @@
 from typing import Dict, List
 from PySide6.QtCore import Qt, QMimeData, QTimer, QPoint, QSize
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy, QComboBox, QGraphicsOpacityEffect, QStyledItemDelegate
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame, QPushButton, QMessageBox, QProgressBar, QSizePolicy, QComboBox, QGraphicsOpacityEffect, QStyledItemDelegate, QStyleOptionViewItem, QStyle
 )
-from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor, QBrush, QStandardItemModel, QStandardItem, QPalette
+from PySide6.QtGui import QPixmap, QDrag, QPainter, QColor, QFont, QCursor, QBrush, QStandardItemModel, QStandardItem
 from models import ProductInfo
-from common import STATUSES, STATUS_BG, PREFS, BUS, scale_into_box, pm_from_blob_safe
+from common import STATUSES, STATUS_COLORS, THEMES, PREFS, BUS, scale_into_box, pm_from_blob_safe
 from db import DatabaseManager
 
 MIMETYPE = "application/x-product-id"
@@ -30,15 +30,36 @@ class ProductCard(QFrame):
 
     def _ui(self):
         from PySide6.QtWidgets import QVBoxLayout, QLabel, QProgressBar
-        self.lay = QVBoxLayout(self)
-        self.lay.setContentsMargins(10, 10, 10, 10)
-        self.img = QLabel(); self.img.setAlignment(Qt.AlignCenter)
-        self.img.setStyleSheet("border: 1px solid #ddd; background:#f5f5f5;")
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.lay.setSpacing(0)
+
+        self.band = QFrame()
+        self.band.setObjectName("KanbanCardBand")
+        self.band.setFixedWidth(4)
+        self.band.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.lay.addWidget(self.band)
+
+        self.body = QWidget()
+        self.body.setObjectName("KanbanCardBody")
+        self.body_l = QVBoxLayout(self.body)
+        self.body_l.setContentsMargins(10, 8, 10, 8)
+        self.body_l.setSpacing(6)
+        self.lay.addWidget(self.body, 1)
+
+        self.img = QLabel()
+        self.img.setObjectName("KanbanCardImage")
+        self.img.setAlignment(Qt.AlignCenter)
         self.img.setScaledContents(False)
-        self.lay.addWidget(self.img)
+        self.body_l.addWidget(self.img)
+
         self.info = QVBoxLayout()
-        self.lbl_code = QLabel(f"<b>{self.product.product_code}</b>")
-        self.lbl_name = QLabel(self.product.product_name); self.lbl_name.setWordWrap(True)
+        self.info.setSpacing(2)
+        self.lbl_code = QLabel(self.product.product_code)
+        self.lbl_code.setProperty("class", "kanban-code")
+        self.lbl_name = QLabel(self.product.product_name)
+        self.lbl_name.setProperty("class", "kanban-name")
+        self.lbl_name.setWordWrap(True)
         self.info.addWidget(self.lbl_code)
         self.lbl_code.setToolTip(self.product.product_code)
         self.info.addWidget(self.lbl_name)
@@ -48,12 +69,17 @@ class ProductCard(QFrame):
         self.lbl_fs = QLabel(f"\U0001FFED {self.product.fabric_supplier}") if self.product.fabric_supplier else None
         self.lbl_fx = QLabel(f"\U0001F3D7\uFE0F {self.product.factory_name}") if self.product.factory_name else None
         for w in [self.lbl_coll, self.lbl_mf, self.lbl_fs, self.lbl_fx]:
-            if w: 
+            if w:
+                w.setProperty("class", "kanban-meta")
                 self.info.addWidget(w)
         for w in [self.lbl_coll, self.lbl_mf, self.lbl_fs, self.lbl_fx]:
-            if w: w.setToolTip(w.text())
-        self.lay.addLayout(self.info)
-        self.pb = QProgressBar(); self.lay.addWidget(self.pb)
+            if w:
+                w.setToolTip(w.text())
+        self.body_l.addLayout(self.info)
+
+        self.pb = QProgressBar()
+        self.pb.setTextVisible(False)
+        self.body_l.addWidget(self.pb)
         if self.product.image_data:
             pm = pm_from_blob_safe(self.product.image_data)
             if not pm.isNull():
@@ -64,6 +90,7 @@ class ProductCard(QFrame):
         else:
             self.img.hide()
         self.pb.setValue(int(self.product.progress_pct or 0))
+        self._apply_status_color()
 
     def set_progress(self, percent: int):
         try:
@@ -78,6 +105,19 @@ class ProductCard(QFrame):
             self.img.setPixmap(spm)
             self.img.setFixedHeight(spm.height())
             self.img.show()
+
+    def _apply_status_color(self):
+        col = STATUS_COLORS.get(self.product.status)
+        if not col:
+            return
+        self.band.setStyleSheet(f"background-color: {col};")
+
+    def set_status(self, status: str):
+        try:
+            self.product.status = status
+        except Exception:
+            pass
+        self._apply_status_color()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -119,10 +159,8 @@ class DimIfEmptyDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         is_empty = bool(index.data(EMPTY_ROLE))
         if is_empty or not (index.flags() & Qt.ItemIsEnabled):
-            opt = option
-            pal = QPalette(opt.palette)
-            pal.setColor(QPalette.Text, QColor("#9aa0a6"))
-            opt.palette = pal
+            opt = QStyleOptionViewItem(option)
+            opt.state &= ~QStyle.State_Enabled
             super().paint(painter, opt, index)
             return
         super().paint(painter, option, index)
@@ -135,11 +173,9 @@ class _DropArea(QWidget):
         self.setAcceptDrops(True)
         # overlay viền drop để tránh thay đổi stylesheet gây flicker
         self._drop_overlay = QFrame(self)
+        self._drop_overlay.setObjectName("KanbanDropOverlay")
         self._drop_overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._drop_overlay.hide()
-        self._drop_overlay.setStyleSheet(
-            "QFrame{border:2px dashed #2563eb;border-radius:4px;background:transparent}"
-        )
 
     def _show_overlay(self, on: bool):
         if on:
@@ -194,12 +230,22 @@ class KanbanColumn(QFrame):
         self.v = QVBoxLayout(self)
         self.v.setContentsMargins(0, 0, 0, 0)
         self.v.setSpacing(0)
+        hdr_wrap = QWidget(self)
+        hdr_wrap.setObjectName("KanbanHeaderWrap")
+        hdr_l = QVBoxLayout(hdr_wrap)
+        hdr_l.setContentsMargins(10, 8, 10, 6)
+        hdr_l.setSpacing(6)
         hdr = QLabel(title)
-        hdr.setObjectName("KanbanHeader")
-        hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hdr.setMinimumHeight(35)
+        hdr.setObjectName("KanbanHeaderTitle")
+        hdr.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hdr.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.v.addWidget(hdr)
+        hdr_l.addWidget(hdr)
+        bar = QFrame()
+        bar.setObjectName("KanbanHeaderBar")
+        bar.setFixedHeight(2)
+        self._apply_header_style(bar)
+        hdr_l.addWidget(bar)
+        self.v.addWidget(hdr_wrap)
         self.scroll = QScrollArea(self)
         self.scroll.setObjectName("KanbanScroll")
         self.scroll.setWidgetResizable(True)
@@ -214,6 +260,12 @@ class KanbanColumn(QFrame):
         self.scroll.setWidget(self.inner)
         self.v.addWidget(self.scroll)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+
+    def _apply_header_style(self, bar: QWidget):
+        base = STATUS_COLORS.get(self.status_code)
+        if not base:
+            return
+        bar.setStyleSheet(f"background-color: {base};")
 
     def _fit_card_width(self, w: QWidget):
         vw = self.scroll.viewport().width()
@@ -234,6 +286,7 @@ class KanbanColumn(QFrame):
 
     def create_item_widget(self, image_path, title, description):
         item_widget = QWidget()
+        item_widget.setObjectName("KanbanCard")
         item_layout = QVBoxLayout(item_widget)
         item_layout.setContentsMargins(4, 4, 4, 4)
         item_layout.setSpacing(4)
@@ -256,22 +309,11 @@ class KanbanColumn(QFrame):
         desc_label = QLabel(description)
         desc_label.setWordWrap(True)
         desc_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        desc_label.setStyleSheet("font-size: 11px; color: #666; margin: 2px;")
+        desc_label.setStyleSheet("font-size: 11px; margin: 2px;")
         desc_label.setMaximumHeight(40)
         item_layout.addWidget(image_label)
         item_layout.addWidget(title_label)
         item_layout.addWidget(desc_label)
-        item_widget.setStyleSheet("""
-            QWidget {
-                background-color: white;
-                border: 1px solid #ddd;
-                border-radius: 6px;
-            }
-            QWidget:hover {
-                border: 1px solid #aaa;
-                background-color: #f8f8f8;
-            }
-        """)
         return item_widget
 
     def load_image_with_ratio(self, pixmap, max_width):
@@ -353,6 +395,8 @@ class KanbanBoard(QWidget):
         self.columns: Dict[str, KanbanColumn] = {}
         self._skip_next_reload = False
         self._ui(); self.reload()
+        self._apply_theme_styles()
+        PREFS.changed.connect(self._on_pref_changed)
         BUS.data_changed.connect(self._on_products_changed)
 
     # --- progress helpers ---
@@ -411,6 +455,73 @@ class KanbanBoard(QWidget):
             self.row.addWidget(col, 1)
         self._load_collections()
         self._refresh_collection_states()
+
+    def _get_theme(self) -> dict:
+        name = str(PREFS.get("theme") or "dark").lower()
+        return THEMES.get(name, THEMES["dark"])
+
+    def _apply_theme_styles(self):
+        t = self._get_theme()
+        self.setStyleSheet(
+            f"""
+#KanbanColumn {{
+    background: {t['bg_elev']};
+    border: 1px solid {t['border']};
+    border-radius: 4px;
+}}
+#KanbanHeaderWrap {{
+    background: transparent;
+    border-bottom: 1px solid {t['border']};
+}}
+#KanbanHeaderTitle {{
+    color: {t['text']};
+    font-weight: 600;
+    letter-spacing: 0.2px;
+}}
+#KanbanScroll {{
+    background: transparent;
+}}
+#KanbanCard {{
+    background: {t['bg_elev']};
+    border: 1px solid {t['border']};
+    border-radius: 4px;
+}}
+#KanbanCardImage {{
+    background: {t['bg']};
+    border: 1px solid {t['border']};
+    border-radius: 2px;
+}}
+#KanbanCard QLabel[class="kanban-name"] {{
+    color: {t['text']};
+}}
+#KanbanCard QLabel[class="kanban-code"] {{
+    color: {t['text']};
+    font-weight: 600;
+}}
+#KanbanCard QLabel[class="kanban-meta"] {{
+    color: {t['subtext']};
+}}
+#KanbanCard QProgressBar {{
+    background: {t['border']};
+    border: none;
+    border-radius: 2px;
+    height: 4px;
+}}
+#KanbanCard QProgressBar::chunk {{
+    background: {t['primary']};
+    border-radius: 2px;
+}}
+#KanbanDropOverlay {{
+    border: 1px solid {t['border_strong']};
+    border-radius: 4px;
+    background: transparent;
+}}
+"""
+        )
+
+    def _on_pref_changed(self, k, v):
+        if k == "theme":
+            self._apply_theme_styles()
 
     def _load_collections(self):
         cur = self.cb_coll.currentData()
@@ -582,7 +693,10 @@ class KanbanBoard(QWidget):
                 card_widget.setParent(None)
                 # update model trên card
                 try:
-                    card_widget.product.status = new_status
+                    if hasattr(card_widget, "set_status"):
+                        card_widget.set_status(new_status)
+                    else:
+                        card_widget.product.status = new_status
                 except Exception:
                     pass
                 dst_col.add_card(card_widget)

@@ -57,28 +57,7 @@ class ProductList(QListWidget):
         self.setAutoScrollMargin(36)
 
         # Solid background to prevent transparency artifacts
-        self.setStyleSheet(
-            """
-            QListWidget {
-                background: #ffffff;
-                border: none;
-                outline: none;
-            }
-            QListWidget::item {
-                background: white;
-                border: 1px solid #dfe1e6;
-                border-radius: 3px;
-                padding: 8px 12px;
-                margin: 2px 0px;
-            }
-            QListWidget::item:hover { background: #f4f5f7; border-color: #c1c7d0; }
-            QListWidget::item:selected { background: #deebff; border-color: #4c9aff; color: #172b4d; }
-            """
-        )
-        self.setAutoFillBackground(True)
-        pal = self.viewport().palette()
-        pal.setColor(QPalette.Base, Qt.white)
-        self.viewport().setPalette(pal)
+        self.setAutoFillBackground(False)
 
     # No stylesheet toggling during drag to avoid flicker
     def _hl(self, on: bool):
@@ -305,10 +284,6 @@ class CollectionSection(QWidget):
 
     def _menu(self, btn):
         m = QMenu(self)
-        m.setStyleSheet(
-            "QMenu { background:#ffffff; color:#111; border:1px solid #ccc; }"
-            "QMenu::item:selected { background:#e9f2ff; color:#111; }"
-        )
         act_rename = QAction("Đổi tên bộ sưu tập", self)
         act_delete = QAction("Xóa bộ sưu tập", self)  # cho phép bấm, sẽ chặn trong hàm xóa
         act_rename.triggered.connect(self._rename_collection)
@@ -499,7 +474,6 @@ class BacklogBoard(QWidget):
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._scroll_body = QWidget(objectName="ScrollBody")
-        self._scroll_body.setStyleSheet("#ScrollBody { background: #fafbfc; }")
         self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.scroll_lay = QVBoxLayout(self._scroll_body)
         self.scroll_lay.setAlignment(Qt.AlignTop)

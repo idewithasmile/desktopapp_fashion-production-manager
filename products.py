@@ -100,15 +100,20 @@ class ImageDropArea(QLabel):
         self.setAcceptDrops(True)
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumHeight(120)
-        self._base_style = (
-            "border:2px dashed #999; border-radius:8px; padding:12px; color:#666;"
-        )
-        self.setStyleSheet(self._base_style)
+        self.setObjectName("ImageDropArea")
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setFrameShadow(QFrame.Plain)
+        self.setLineWidth(1)
+        self.setProperty("dragActive", False)
         self.setText("Kéo & thả ảnh vào đây\nhoặc bấm để chọn")
 
+    def _set_drag_active(self, on: bool):
+        self.setProperty("dragActive", on)
+        self.style().polish(self)
+        self.update()
+
     def _highlight(self, on: bool):
-        self.setStyleSheet(self._base_style if not on else
-                           "border:2px dashed #4caf50; border-radius:8px; padding:12px; color:#2e7d32;")
+        self._set_drag_active(on)
 
     def mousePressEvent(self, ev):
         paths, _ = QFileDialog.getOpenFileNames(self, "Chọn ảnh", "",
@@ -509,7 +514,7 @@ class ProductUpdateConfirmDialog(QDialog):
             l_new = QLabel(new_val)
             # tô đỏ khi khác giá trị cũ và new có dữ liệu
             if new_val and (new_val.strip() != (old.get(k) or "").strip()):
-                l_new.setStyleSheet("color:#d32f2f; font-weight:600;")
+                f = l_new.font(); f.setBold(True); l_new.setFont(f)
             lay.addWidget(l_attr, row, 0)
             lay.addWidget(l_old,  row, 1)
             lay.addWidget(l_new,  row, 2)
@@ -611,7 +616,10 @@ class ProductDialog(QDialog):
         self.img = QLabel("Không có hình ảnh")
         self.img.setFixedSize(220,160)
         self.img.setAlignment(Qt.AlignCenter)
-        self.img.setStyleSheet("border:1px solid #ddd;background:#f5f5f5")
+        self.img.setObjectName("ProductImagePreview")
+        self.img.setFrameShape(QFrame.StyledPanel)
+        self.img.setFrameShadow(QFrame.Plain)
+        self.img.setLineWidth(1)
         row = QHBoxLayout(); up = QPushButton("Chọn hình"); rm = QPushButton("Xoá hình"); up.clicked.connect(self._pick); rm.clicked.connect(self._rm)
         row.addWidget(up); row.addWidget(rm)
         lay.addWidget(self.img)
@@ -897,7 +905,11 @@ class ProductListWidget(QWidget):
         for i, r in enumerate(rows):
             # image
             img = self.db.query("SELECT TOP 1 thumb FROM dbo.v_product_primary_image WHERE product_id=(SELECT id FROM dbo.products WHERE product_code=?)", [r['product_code']])
-            lbl = QLabel(); lbl.setFixedSize(64,64); lbl.setAlignment(Qt.AlignCenter); lbl.setStyleSheet("border:1px solid #eee;background:#fafafa")
+            lbl = QLabel(); lbl.setFixedSize(64,64); lbl.setAlignment(Qt.AlignCenter)
+            lbl.setObjectName("ProductThumb")
+            lbl.setFrameShape(QFrame.StyledPanel)
+            lbl.setFrameShadow(QFrame.Plain)
+            lbl.setLineWidth(1)
             if img and img[0].get('thumb'):
                 px = pm_from_blob_safe(img[0]['thumb'])
                 lbl.setPixmap(px.scaled(64,64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
@@ -1079,7 +1091,7 @@ class ProductConflictDialog(QDialog):
             it_old = QLabel("" if o is None else str(o))
             it_new = QLabel("" if n is None else str(n))
             if (str(o) or "") != (str(n) or "") and (n is not None and n != ""):
-                it_new.setStyleSheet("color:#DC2626; font-weight:600;")
+                f = it_new.font(); f.setBold(True); it_new.setFont(f)
             lay.addWidget(it_old, row, 1); lay.addWidget(it_new, row, 2)
             row += 1
 
@@ -1271,6 +1283,7 @@ class ProductsManagementWidget(QWidget):
         
         # chỉ còn nút Xóa lọc + View + Export/Import/Thêm sản phẩm
         self.btn_reset = QPushButton("Xóa lọc")
+        self.btn_reset.setObjectName("FilterResetButton")
         self.btn_export_xlsx = QPushButton("Export Excel")
         self.btn_import_xlsx = QPushButton("Import Excel")
         self.btn_add_product = QPushButton("Thêm sản phẩm")
@@ -1531,10 +1544,9 @@ class ProductsManagementWidget(QWidget):
         except Exception:
             active = self._filters_active() if hasattr(self, "_filters_active") else False
         btn.setEnabled(True)
-        btn.setStyleSheet(
-            "QPushButton{background:#d32f2f;color:white;}" if active
-            else "QPushButton{background:#e0e0e0;color:#777;}"
-        )
+        btn.setProperty("active", bool(active))
+        btn.style().polish(btn)
+        btn.update()
 
     def _clear_filters(self):
         # dừng debounce đang chờ để tránh chạy search với trạng thái cũ
@@ -1796,7 +1808,11 @@ class ProductsManagementWidget(QWidget):
                     st_code, st_label = normalize_status(r.get("status"))
                     it_st = QTableWidgetItem(st_label)
                     it_st.setData(Qt.UserRole, st_code)
-                    it_st.setBackground(QColor(STATUS_COLORS.get(st_code, "#cccccc")))
+                    base = STATUS_COLORS.get(st_code)
+                    if base:
+                        bg = QColor(base)
+                        bg.setAlphaF(0.2)
+                        it_st.setBackground(bg)
                     self.tbl.setItem(row, c, it_st)
                     continue
 
@@ -2703,7 +2719,6 @@ class ProductFormDialog(QDialog):
 
         # Form trái
         left_card = QFrame(); left_card.setObjectName("LeftCard")
-        left_card.setStyleSheet("QFrame#LeftCard{background:#fff;border:1px solid #e5e7eb;border-radius:8px;}")
         lf = QVBoxLayout(left_card); lf.setContentsMargins(12, 12, 12, 12); lf.setSpacing(10)
 
         # Thông tin cơ bản
@@ -2736,12 +2751,11 @@ class ProductFormDialog(QDialog):
 
         # Ô ảnh phải, trên cùng
         right_card = QFrame(); right_card.setObjectName("RightCard")
-        right_card.setStyleSheet("QFrame#RightCard{background:#fff;border:1px solid #e5e7eb;border-radius:8px;}")
         right_card.setMinimumWidth(320); right_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         rv = QVBoxLayout(right_card); rv.setContentsMargins(12, 12, 12, 12); rv.setSpacing(8)
         self.img_preview = QLabel("Chưa có ảnh"); self.img_preview.setAlignment(Qt.AlignCenter)
+        self.img_preview.setObjectName("ProductImagePreview")
         self.img_preview.setFixedHeight(240)
-        self.img_preview.setStyleSheet("QLabel{background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;}")
         rv.addWidget(QLabel("Ảnh hiển thị")); rv.addWidget(self.img_preview, 1)
         content.addWidget(right_card, 0, 1, 1, 1)
 

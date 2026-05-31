@@ -1,5 +1,5 @@
 from typing import Any
-from PySide6.QtGui import QPalette, QColor, QPixmap
+from PySide6.QtGui import QPixmap
 from PySide6.QtCore import QObject, Signal, QSettings, QSize, Qt
 
 # 10 trạng thái theo quy trình đã chuẩn hoá trong DB
@@ -139,157 +139,16 @@ def _density_css(mode: str) -> str:
     """
 
 def apply_theme(app, name: str):
-    c = THEMES.get(str(name).lower(), THEMES["dark"])
-
-    # QPalette
-    pal = QPalette()
-    pal.setColor(QPalette.Window, QColor(c["bg"]))
-    pal.setColor(QPalette.Base, QColor(c["bg_elev"]))
-    pal.setColor(QPalette.AlternateBase, QColor(c["bg"]))
-    pal.setColor(QPalette.ToolTipBase, QColor(c["bg_elev"]))
-    pal.setColor(QPalette.ToolTipText, QColor(c["text"]))
-    pal.setColor(QPalette.Text, QColor(c["text"]))
-    pal.setColor(QPalette.Button, QColor(c["bg_elev"]))
-    pal.setColor(QPalette.ButtonText, QColor(c["text"]))
-    pal.setColor(QPalette.WindowText, QColor(c["text"]))
-    pal.setColor(QPalette.Link, QColor(c["primary"]))
-    pal.setColor(QPalette.Highlight, QColor(c["selection"]))
-    pal.setColor(QPalette.HighlightedText, QColor(c["text"]))
-    app.setPalette(pal)
-
-    # Stylesheet (áp dụng nền, chữ, border, hover, scrollbar, tab, menu, bảng…)
-    css = f"""
-    QWidget {{
-        background: {c["bg"]};
-        color: {c["text"]};
-    }}
-    QMainWindow, QDialog, QMenu, QMenuBar, QStatusBar {{
-        background: {c["bg"]};
-    }}
-    QGroupBox, QFrame#Card, QFrame#KanbanColumn {{
-        background: {c["bg_elev"]};
-        border: 1px solid {c["border"]};
-        border-radius: 8px;
-    }}
-    QLabel#KanbanHeader {{
-        background: {c["primary"]};
-        color: {c["primary_text"]};
-        padding: 6px;
-        border-top-left-radius: 8px;
-        border-top-right-radius: 8px;
-    }}
-    QPushButton {{
-        background: {c["bg_elev"]};
-        color: {c["text"]};
-        border: 1px solid {c["border"]};
-        border-radius: 6px;
-    }}
-    QPushButton:hover {{ background: {c["hover"]}; }}
-    QPushButton:pressed {{ background: {c["selection"]}; }}
-    QPushButton[primary="true"] {{
-        background: {c["primary"]};
-        color: {c["primary_text"]};
-        border: none;
-    }}
-    QLineEdit, QComboBox, QSpinBox, QTextEdit {{
-        background: {c["bg_elev"]};
-        color: {c["text"]};
-        border: 1px solid {c["border"]};
-        border-radius: 6px;
-        selection-background-color: {c["selection"]};
-    }}
-    QTabWidget::pane {{
-        border: 1px solid {c["border"]};
-        border-radius: 8px;
-        background: {c["bg_elev"]};
-    }}
-    QTabBar::tab {{
-        background: {c["bg_elev"]};
-        color: {c["text"]};
-        border: 1px solid {c["border"]};
-        border-bottom: none;
-        border-top-left-radius: 6px;
-        border-top-right-radius: 6px;
-        padding: 6px 10px;
-        margin-right: 4px;
-    }}
-    QTabBar::tab:selected {{ background: {c["hover"]}; }}
-    QHeaderView::section {{
-        background: {c["bg_elev"]};
-        color: {c["subtext"]};
-        border: 1px solid {c["border"]};
-        padding: 6px;
-    }}
-    QTableView {{
-        gridline-color: {c["border"]};
-        selection-background-color: {c["selection"]};
-        selection-color: {c["text"]};
-        alternate-background-color: {c["bg"]};
-        background: {c["bg_elev"]};
-    }}
-    QScrollBar:vertical {{
-        background: {c["scroll_bg"]};
-        width: 12px; margin: 2px;
-    }}
-    QScrollBar::handle:vertical {{
-        background: {c["scroll_handle"]};
-        min-height: 24px; border-radius: 6px;
-    }}
-    QScrollBar:horizontal {{
-        background: {c["scroll_bg"]};
-        height: 12px; margin: 2px;
-    }}
-    QScrollBar::handle:horizontal {{
-        background: {c["scroll_handle"]};
-        min-width: 24px; border-radius: 6px;
-    }}
-    QToolTip {{
-        background: {c["bg_elev"]};
-        color: {c["text"]};
-        border: 1px solid {c["border"]};
-        padding: 4px 6px;
-    }}
-    """
-    # gộp thêm density
-    css += _density_css(PREFS.get("density"))
-    # >>> Viền dày cho CỘT và ITEM theo yêu cầu <<<
-    css += f"""
-    QFrame#KanbanColumn {{ border: 2px solid {c["border_strong"]}; }}
-    QFrame#Card         {{ border: 2px solid {c["border_strong"]}; }}
-    """
-    # Thêm CSS ưu tiên cao nhất cho cột và item Kanban
-    css += f"""
-    /* reset chung để tránh double-frame */
-    QScrollArea, QScrollArea QWidget {{ border: none; background: transparent; }}
-
-    /* CỘT */
-    QFrame#KanbanColumn {{
-        background: {c["bg_elev"]};
-        border: 1.5px solid {c["border_strong"]};
-        border-radius: 10px;
-        margin: 0px;
-        padding: 0px;
-    }}
-
-    /* ITEM */
-    QFrame#KanbanCard {{
-        background: {c["bg_elev"]};
-        border: 1.5px solid {c["border_strong"]};
-        border-radius: 10px;
-        padding: 6px;
-    }}
-
-    /* Header cột giữ màu, không che viền */
-    QLabel#KanbanHeader {{
-        background: {c["primary"]};
-        color: {c["primary_text"]};
-        border: none;
-        border-top-left-radius: 10px;
-        border-top-right-radius: 10px;
-        padding: 6px;
-    }}
-    """
-    app.setStyleSheet(css)
+    _ = name
+    base = app.styleSheet() or ""
+    start = "/* density:start */"
+    end = "/* density:end */"
+    if start in base and end in base:
+        pre = base.split(start)[0]
+        post = base.split(end, 1)[1]
+        base = pre + post
+    density_css = _density_css(PREFS.get("density"))
+    app.setStyleSheet(base + f"\n{start}\n{density_css}\n{end}\n")
 
 class EventBus(QObject):
     data_changed = Signal(str, str, list, dict)  # entity, action, ids, fields

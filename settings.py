@@ -63,5 +63,5 @@ def get_lang(default: str = "vi") -> str:
 
 def get_theme(default: str = "light") -> str:
     """Đọc chủ đề mặc định từ .env (APP_THEME=light|dark)."""
-    v = os.getenv("APP_THEME", default).lower()
-    return "light" if v == "light" else "dark"
+    v = os.getenv("APP_THEME", "light").lower()
+    return "dark" if v == "dark" else "light"
